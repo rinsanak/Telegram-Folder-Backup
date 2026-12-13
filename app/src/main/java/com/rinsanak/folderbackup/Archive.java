@@ -413,7 +413,16 @@ final class Archive {
     }
 
     private void styleTile(LinearLayout tile, boolean checked) {
-        tile.setBackground(activity.shape(checked ? MainActivity.TINT : Color.WHITE, 16));
+        tile.setBackground(activity.shape(checked ? 0xffd5e5ff : Color.WHITE, 16));
+        if (checked) {
+            var outline = new android.graphics.drawable.GradientDrawable();
+            outline.setColor(Color.TRANSPARENT);
+            outline.setCornerRadius(activity.dp(16));
+            outline.setStroke(activity.dp(3), MainActivity.BLUE);
+            tile.setForeground(outline);
+        } else {
+            tile.setForeground(null);
+        }
         tile.setSelected(checked);
     }
 
