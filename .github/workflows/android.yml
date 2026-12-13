@@ -1,0 +1,125 @@
+name: Android build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      initialize_signing:
+        description: Create the persistent signing key if this repository has never released an APK
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: ./gradlew --no-daemon :app:assembleDebug :app:lintDebug
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: production-apk-release
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n "s/^[[:space:]]*versionName '\\([0-9]*\\.[0-9]*\\.[0-9]*\\)'$/\\1/p" app/build.gradle)
+          test -n "$version"
+          tag="v$version"
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo 'Git tag and versionName differ.' >&2
+            exit 1
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag already exists. Bump versionName and versionCode before releasing." >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Restore or initialize release signing key
+        env:
+          BACKUP_KEY_PASSWORD: ${{ secrets.BACKUP_KEY_PASSWORD }}
+          INITIALIZE_SIGNING: ${{ inputs.initialize_signing }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$BACKUP_KEY_PASSWORD" || { echo 'Set the BACKUP_KEY_PASSWORD repository Actions secret first.' >&2; exit 1; }
+          umask 077
+          export BACKUP_KEYSTORE="$RUNNER_TEMP/folder-backup.p12"
+          encrypted="$RUNNER_TEMP/folder-backup.p12.enc"
+          if gh release view signing-key >/dev/null 2>&1; then
+            gh release download signing-key --pattern folder-backup.p12.enc --dir "$RUNNER_TEMP"
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 \
+              -pass env:BACKUP_KEY_PASSWORD -in "$encrypted" -out "$BACKUP_KEYSTORE"
+            keytool -list -keystore "$BACKUP_KEYSTORE" -storepass:env BACKUP_KEY_PASSWORD -alias folder-backup >/dev/null
+          elif [[ "$INITIALIZE_SIGNING" == true ]]; then
+            if gh release list --limit 100 --json tagName --jq '.[].tagName' | grep -q '^v[0-9]'; then
+              echo 'An APK release already exists. Restore its signing key instead.' >&2
+              exit 1
+            fi
+            keytool -genkeypair -storetype PKCS12 -keystore "$BACKUP_KEYSTORE" \
+              -alias folder-backup -keyalg RSA -keysize 3072 -validity 12000 \
+              -dname 'CN=Telegram Folder Backup Release' -storepass:env BACKUP_KEY_PASSWORD \
+              -keypass:env BACKUP_KEY_PASSWORD -noprompt
+            openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 \
+              -pass env:BACKUP_KEY_PASSWORD -in "$BACKUP_KEYSTORE" -out "$encrypted"
+            gh release create signing-key "$encrypted" --target "$GITHUB_SHA" \
+              --prerelease --latest=false --title 'Android signing key backup (encrypted)' \
+              --notes 'Encrypted signing key for Android update continuity. See README for recovery.'
+          else
+            echo 'Signing key asset missing. Initialize signing on the first release only.' >&2
+            exit 1
+          fi
+          echo "BACKUP_KEYSTORE=$BACKUP_KEYSTORE" >> "$GITHUB_ENV"
+
+      - name: Build and verify signed APK
+        env:
+          BACKUP_KEY_PASSWORD: ${{ secrets.BACKUP_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon :app:assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk FolderBackup.apk
+          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          signature_report=$("$apksigner" verify --verbose --print-certs FolderBackup.apk)
+          printf '%s\n' "$signature_report"
+          apk_fingerprint=$(printf '%s\n' "$signature_report" | sed -nE 's/^(Signer #[0-9]+|V[0-9.]+ Signer:?) certificate SHA-256 digest: ([[:xdigit:]]{64})$/\2/p' | sort -u)
+          key_fingerprint=$(keytool -exportcert -keystore "$BACKUP_KEYSTORE" -alias folder-backup \
+            -storepass:env BACKUP_KEY_PASSWORD | sha256sum | cut -d' ' -f1)
+          test "$apk_fingerprint" = "$key_fingerprint"
+          sha256sum FolderBackup.apk > FolderBackup.apk.sha256
+
+      - name: Publish GitHub Release
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          gh release create "$RELEASE_TAG" FolderBackup.apk FolderBackup.apk.sha256 \
+            --target "$GITHUB_SHA" --latest --title "Folder Backup $RELEASE_TAG" --generate-notes
+
+      - name: Remove decrypted signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/folder-backup.p12"
