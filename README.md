@@ -29,6 +29,7 @@ Android lets you pick accessible folders such as DCIM, Pictures, Movies and Docu
 - [ ] **Video Quick Play.** Play and seek in supported Telegram-backed videos with partial downloads. Provide a full-download fallback for incompatible files. Test buffering, seeking, and network interruptions on Android.
 - [ ] **Similar Photo Stacks.** Group visually similar photos on request using thumbnails, show them separately from exact duplicates, and let the user review and choose which to keep. Avoid automatic removal.
 - [ ] **Free up phone space.** Preview verified local media and the estimated reclaimable space. Offer this flow after Restore has been tested on Android. Confirm the Telegram copy is still accessible, verify the matching local file, and use Android's confirmation and Trash flow where supported. Keep items outside cleanup when the copy or a recoverable deletion path cannot be verified.
+- [ ] **Reconnect existing backup.** After switching phones or reinstalling, sign in with the same Telegram account and select an existing TeleKeep album. Explicitly link it to an Android folder selected on the new device and resume backups into the same Telegram group. Preserve the album and uploaded media, avoid creating a replacement group, and reconcile against existing exact-content matches before sending new files.
 
 Preserve existing albums and upload receipts across updates. Keep automatic backup charging-only on unmetered Wi-Fi, and keep video playback and photo similarity processing demand-driven.
 
