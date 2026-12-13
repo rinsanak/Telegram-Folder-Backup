@@ -15,6 +15,11 @@ An Android app that copies files from selected device folders into separate priv
 
 Android lets you pick accessible folders such as DCIM, Pictures, Movies and Documents. Its file picker restricts the storage root, Download root and other apps' private directories on newer Android versions. Originals are uploaded as documents to retain their bytes and filenames where possible. Telegram applies its normal file and request limits. The app checks that each backup group is private, has only the signed-in account as a member, and has auto-delete disabled. The selected files are stored in Telegram cloud chats. GitHub stores the app source and APK releases.
 
+## Next update
+
+- **Gallery previews and downloads.** A tap opens an in-app preview without creating a permanent media copy. Use app-private temporary data only where decoding requires it, and clean up preview downloads safely after use. Existing private preview downloads can be reclaimed without touching pending uploads, login data or files explicitly saved by the user. Long-press a photo or video and choose **Download** to save the original to a phone location the user selects. Keep the existing multi-select actions.
+- **Telegram captions.** Show a clean caption with the capture date when known. Preserve the backup metadata needed for duplicate checks, reconnect, restore and Cloud Trash. Keep reading earlier backup messages and avoid rewriting existing captions in bulk.
+
 ## Release notes
 
 **v1.2.3** uses WorkManager’s public result API for backup diagnostics. **v1.2.2** adds an icon-only diagnostic toggle in the top bar. Tap once to record TeleKeep and Telegram operation diagnostics, then tap the stop icon to export one redacted text report. Home and Backup Dashboard show phone-folder photo and video totals and confirmed backup counts after a scan. Failed items display their last known reason. Album and search views chronologically use the original capture date when known, label the upload-date fallback, and can read missing dates from older originals on request. New uploads include the known capture date in their Telegram caption. Telegram still assigns the message timestamp when it receives an upload. TeleKeep spaces outgoing uploads and respects Telegram send wait times. Home, navigation and album controls use accessible icons.
