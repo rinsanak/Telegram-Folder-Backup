@@ -19,6 +19,8 @@ Android lets you pick accessible folders such as DCIM, Pictures, Movies and Docu
 
 **v1.1.0** adds the TeleKeep name and icon, photos-and-videos-only uploads, empty albums, manual additions, album renaming, multi-select moves, a Duplicates tab, and the Home update icon. Existing Telegram groups, phone-folder links, and upload receipts carry over from v1.0.x.
 
+**v1.2.1** reads Telegram chat history directly and checks the sender and backup marker in the app. This fixes the invalid Telegram search filter that could prevent albums from loading and stop new uploads at the duplicate check. Existing pending items can be retried from their album, and failed file backups can be retried from the Backup Dashboard.
+
 ## TeleKeep v1.2.0
 
 - **Restore to phone.** Restore a single item, a selection, or an entire album to an Android folder the user chooses. Record relative source paths for new backups and recreate the subfolder tree during restore. Restore older uploads to their album folder when the original path is unavailable. Preserve original bytes and handle filename collisions without overwriting unrelated files.

@@ -48,8 +48,40 @@ final class AlbumFiles {
     }
 
     TdApi.FoundChatMessages page(long chat, long owner, long from) throws Exception {
-        return telegram.request(new TdApi.SearchChatMessages(chat, null, "",
-            new TdApi.MessageSenderUser(owner), from, 0, 45, new TdApi.SearchMessagesFilterDocument()), 45);
+        return historyPage(telegram, chat, owner, from);
+    }
+
+    static TdApi.FoundChatMessages historyPage(Telegram telegram, long chat, long owner, long from)
+            throws Exception {
+        // Telegram does not support every combination of sender, query and file search filters.
+        // Keep the Telegram history cursor even when this page contains only service messages.
+        TdApi.Messages history = telegram.request(new TdApi.GetChatHistory(chat, from, 0, 100, false), 45);
+        return filterHistoryPage(history, owner, from);
+    }
+
+    static TdApi.FoundChatMessages filterHistoryPage(TdApi.Messages history, long owner, long from) {
+        var media = new ArrayList<TdApi.Message>();
+        long next = 0;
+        for (TdApi.Message message : history.messages) {
+            if (message == null || message.id <= 0 || (from != 0 && message.id >= from)) continue;
+            if (next == 0 || message.id < next) next = message.id;
+            if (ownedBy(message, owner) && message.sendingState == null
+                    && BackupStore.markerOf(message) != null) media.add(message);
+        }
+        return new TdApi.FoundChatMessages(-1, media.toArray(new TdApi.Message[0]), next);
+    }
+
+    static TdApi.Message findMarker(Telegram telegram, long chat, long owner, String marker, String caption)
+            throws Exception {
+        long from = 0;
+        do {
+            TdApi.FoundChatMessages page = historyPage(telegram, chat, owner, from);
+            for (TdApi.Message message : page.messages) {
+                if (matches(message, owner, marker, caption)) return message;
+            }
+            from = page.nextFromMessageId;
+        } while (from != 0);
+        return null;
     }
 
     List<List<Media>> duplicates(Map<Long, String> albums, long owner) throws Exception {
@@ -316,19 +348,10 @@ final class AlbumFiles {
             TdApi.Message found = get(target, receipt.id());
             if (matches(found, owner, marker, caption)) return found;
         }
-        long from = 0;
-        while (true) {
-            TdApi.FoundChatMessages result = telegram.request(new TdApi.SearchChatMessages(target,
-                null, marker, new TdApi.MessageSenderUser(owner), from, 0, 20,
-                new TdApi.SearchMessagesFilterDocument()), 45);
-            for (TdApi.Message message : result.messages) {
-                if (!matches(message, owner, marker, caption)) continue;
-                TdApi.Message current = get(target, message.id);
-                if (matches(current, owner, marker, caption)) return current;
-            }
-            if (result.nextFromMessageId == 0 || result.nextFromMessageId == from) return null;
-            from = result.nextFromMessageId;
-        }
+        TdApi.Message match = findMarker(telegram, target, owner, marker, caption);
+        if (match == null) return null;
+        TdApi.Message current = get(target, match.id);
+        return matches(current, owner, marker, caption) ? current : null;
     }
 
     private static boolean matches(TdApi.Message message, long owner, String marker, String caption) {

@@ -31,8 +31,7 @@ final class CloudIndex {
         var legacy = new ArrayList<AlbumFiles.Media>();
         long from = 0;
         do {
-            var page = telegram.request(new TdApi.SearchChatMessages(chat, null, "",
-                new TdApi.MessageSenderUser(owner), from, 0, 100, new TdApi.SearchMessagesFilterDocument()), 45);
+            var page = AlbumFiles.historyPage(telegram, chat, owner, from);
             for (TdApi.Message message : page.messages) {
                 AlbumFiles.Media media = AlbumFiles.media(message, "");
                 if (media == null) continue;

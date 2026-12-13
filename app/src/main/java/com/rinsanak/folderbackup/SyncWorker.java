@@ -36,6 +36,8 @@ public final class SyncWorker extends Worker {
     private static final String AUTOMATIC = "automatic";
     private static final String PICKS_ONLY = "picks_only";
     private static final String RETRY_ONLY = "retry_only";
+    private static final String RETRY_PICKS_WORK = "telekeep-retry-pending-picks";
+    private static final String RETRY_FAILURES_WORK = "telekeep-retry-failed-files";
     private enum Outcome { SENT, SKIPPED, WAITING }
     private record Directory(String id, String path) {}
     private static final ReentrantLock BACKUP_LOCK = new ReentrantLock();
@@ -51,7 +53,21 @@ public final class SyncWorker extends Worker {
 
     static void enqueuePicks(Context context) { enqueueSpecific(context, PICKS_ONLY); }
 
-    static void enqueueRetry(Context context) { enqueueSpecific(context, RETRY_ONLY); }
+    static void enqueueRetry(Context context) {
+        enqueueImmediateRetry(context, RETRY_FAILURES_WORK, RETRY_ONLY);
+    }
+
+    static void retryPending(Context context) {
+        enqueueImmediateRetry(context, RETRY_PICKS_WORK, PICKS_ONLY);
+    }
+
+    private static void enqueueImmediateRetry(Context context, String uniqueName, String mode) {
+        Constraints network = new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build();
+        var request = new OneTimeWorkRequest.Builder(SyncWorker.class).setConstraints(network)
+            .setInputData(new Data.Builder().putBoolean(mode, true).build());
+        if (RETRY_ONLY.equals(mode)) request.addTag(Dashboard.RETRY_TAG);
+        WorkManager.getInstance(context).enqueueUniqueWork(uniqueName, ExistingWorkPolicy.KEEP, request.build());
+    }
 
     static void enqueueDecisions(Context context) { enqueueSpecific(context, "decisions"); }
 
@@ -59,7 +75,6 @@ public final class SyncWorker extends Worker {
         Constraints network = new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build();
         var request = new OneTimeWorkRequest.Builder(SyncWorker.class).setConstraints(network)
             .setInputData(new Data.Builder().putBoolean(mode, true).build());
-        if (RETRY_ONLY.equals(mode)) request.addTag(Dashboard.RETRY_TAG);
         WorkManager.getInstance(context).enqueueUniqueWork(SYNC, ExistingWorkPolicy.APPEND_OR_REPLACE,
             request.build());
     }
@@ -90,7 +105,10 @@ public final class SyncWorker extends Worker {
     }
 
     static void stop(Context context) {
-        WorkManager.getInstance(context).cancelUniqueWork(SYNC);
+        WorkManager manager = WorkManager.getInstance(context);
+        manager.cancelUniqueWork(SYNC);
+        manager.cancelUniqueWork(RETRY_PICKS_WORK);
+        manager.cancelUniqueWork(RETRY_FAILURES_WORK);
         schedule(context, false);
     }
 
@@ -366,14 +384,11 @@ public final class SyncWorker extends Worker {
         if (receipt != null && receipt.sent()) return Outcome.SKIPPED;
 
         if (receipt != null) {
-            TdApi.FoundChatMessages existing = telegram.request(new TdApi.SearchChatMessages(
-                chat, null, marker, new TdApi.MessageSenderUser(owner), 0, 0, 20, null), 45);
-            for (TdApi.Message message : existing.messages) {
-                if (message.sendingState == null && marker.equals(BackupStore.markerOf(message))) {
-                    store.remember(chat, marker, message.id, true);
-                    eraseStaging(chat, marker, entry.name());
-                    return Outcome.SKIPPED;
-                }
+            TdApi.Message existing = AlbumFiles.findMarker(telegram, chat, owner, marker, null);
+            if (existing != null) {
+                store.remember(chat, marker, existing.id, true);
+                eraseStaging(chat, marker, entry.name());
+                return Outcome.SKIPPED;
             }
         }
 

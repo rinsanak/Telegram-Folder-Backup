@@ -186,7 +186,13 @@ final class Archive {
         body.addView(status);
         activity.io.execute(() -> {
             try {
-                TdApi.FoundChatMessages results = files.page(chat, owner, from);
+                long cursor = from;
+                TdApi.FoundChatMessages page;
+                do {
+                    page = files.page(chat, owner, cursor);
+                    cursor = page.nextFromMessageId;
+                } while (page.messages.length == 0 && cursor != 0 && !Thread.currentThread().isInterrupted());
+                TdApi.FoundChatMessages results = page;
                 activity.runOnUiThread(() -> {
                     if (!activity.visible(token)) return;
                     body.removeView(status);
@@ -389,9 +395,12 @@ final class Archive {
 
     private void addPending(LinearLayout body, int token, long owner, long chat) {
         try (BackupStore store = new BackupStore(activity)) {
+            boolean hasPending = false;
             for (BackupStore.Pick pick : store.queued(owner)) {
+                if (pick.chat() != chat) continue;
+                hasPending = true;
                 Uri uri = Uri.parse(pick.uri());
-                if (pick.chat() != chat || !"file".equals(uri.getScheme())) continue;
+                if (!"file".equals(uri.getScheme())) continue;
                 var card = activity.card();
                 var image = new ImageView(activity);
                 image.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -412,6 +421,12 @@ final class Archive {
                         });
                     } catch (java.io.IOException ignored) { /* A completed upload removed its staged file. */ }
                 });
+            }
+            if (hasPending) {
+                body.addView(activity.button("Retry pending uploads", MainActivity.TINT, MainActivity.BLUE, () -> {
+                    SyncWorker.retryPending(activity);
+                    activity.toast("Pending uploads queued for retry");
+                }));
             }
         }
     }
