@@ -35,7 +35,7 @@ final class DebugLog {
         TELEGRAM_AUTH_STATE, TELEGRAM_AUTH_REQUEST, TELEGRAM_AUTH_FAILED,
         TELEGRAM_REQUEST_STARTED, TELEGRAM_REQUEST_FINISHED, TELEGRAM_REQUEST_FAILED,
         TELEGRAM_UPLOAD_SENT, TELEGRAM_UPLOAD_FAILED, TELEGRAM_RATE_LIMIT,
-        EXISTING_FAILURE_SNAPSHOT_UNAVAILABLE
+        EXISTING_FAILURE_SNAPSHOT_UNAVAILABLE, RETRY_SOURCE_SCAN, PREVIEW_CACHE_CLEANUP_FAILED
     }
 
     private enum Reason {
@@ -48,7 +48,7 @@ final class DebugLog {
         IO_ERROR, OTHER_ERROR
     }
 
-    private static final int MAX_BYTES = 256 * 1024;
+    private static final int MAX_BYTES = 512 * 1024;
     private static final int MAX_REPORTS = 3;
     private static final String REPORT_PREFIX = "telekeep-diagnostics-";
     private static File active;
@@ -69,7 +69,8 @@ final class DebugLog {
         if (isRecording(context)) return;
         File temp = File.createTempFile(REPORT_PREFIX, ".tmp", active.getParentFile());
         try {
-            byte[] beginning = (header() + line("RECORDING_STARTED")).getBytes(StandardCharsets.UTF_8);
+            byte[] beginning = (header() + line("RECORDING_STARTED android_api="
+                + android.os.Build.VERSION.SDK_INT)).getBytes(StandardCharsets.UTF_8);
             Files.write(temp.toPath(), beginning);
             Files.move(temp.toPath(), active.toPath(), StandardCopyOption.ATOMIC_MOVE);
             recording = true;
@@ -126,13 +127,19 @@ final class DebugLog {
         telegram(context, event, null, error);
     }
 
-    static synchronized void telegram(Context context, Event event, Class<?> operation, Throwable error) {
+    static void telegram(Context context, Event event, Class<?> operation, Throwable error) {
+        telegram(context, event, operation, error, -1);
+    }
+
+    static synchronized void telegram(Context context, Event event, Class<?> operation, Throwable error,
+                                      long elapsedMillis) {
         if (!isRecording(context)) return;
         String detail = event.name();
         if (operation != null && operation.getEnclosingClass() == TdApi.class) {
             detail += " operation=" + operation.getSimpleName();
         }
         if (error != null) detail += describe(error);
+        if (elapsedMillis >= 0) detail += " elapsed_ms=" + elapsedMillis;
         record(detail);
     }
 
@@ -206,6 +213,7 @@ final class DebugLog {
     // Only fixed categories leave this method. Exception messages and stored reasons may contain private data.
     private static Reason classify(String detail, Reason fallback) {
         if (detail == null) return fallback;
+        if (detail.startsWith("Failed to determine if ")) return Reason.SOURCE_UNAVAILABLE;
         if (detail.startsWith("FLOOD_WAIT_") || detail.startsWith("SLOWMODE_WAIT_")
                 || detail.startsWith("Too Many Requests") || detail.startsWith("Telegram asked TeleKeep to wait (")
                 || detail.startsWith("Telegram paused uploads. Retry after at least ")
@@ -218,6 +226,7 @@ final class DebugLog {
             case "Invalid backup group." -> Reason.BACKUP_GROUP_INVALID;
             case "Upload paused. The Telegram group must be private, have only you and keep messages." -> Reason.BACKUP_GROUP_REQUIREMENTS;
             case "Pending file path is missing." -> Reason.SOURCE_MISSING;
+            case "File is missing from the linked folder. Check that it still exists." -> Reason.SOURCE_MISSING;
             case "The pending photo is unavailable.", "This file could not be opened. Pick it again.",
                 "Android could not open the file.", "Android could not read this folder.",
                 "Android could not open this folder.",

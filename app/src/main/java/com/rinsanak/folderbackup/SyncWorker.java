@@ -324,8 +324,8 @@ public final class SyncWorker extends Worker {
         }
     }
 
-    private int syncFolder(Telegram telegram, BackupStore store, BackupStore.Folder folder,
-                           CloudIndex index, Dashboard.Run run) throws Exception {
+    private java.util.Map<String, Documents.Entry> scanFolder(Telegram telegram, BackupStore.Folder folder)
+            throws Exception {
         var resolver = getApplicationContext().getContentResolver();
         Uri tree = Uri.parse(folder.uri());
         if (resolver.getPersistedUriPermissions().stream()
@@ -334,7 +334,7 @@ public final class SyncWorker extends Worker {
         }
         var directories = new ArrayDeque<Directory>();
         var seen = new HashSet<String>();
-        var entries = new java.util.ArrayList<java.util.Map.Entry<String, Documents.Entry>>();
+        var entries = new java.util.LinkedHashMap<String, Documents.Entry>();
         directories.add(new Directory(DocumentsContract.getTreeDocumentId(tree), ""));
         while (!directories.isEmpty()) {
             if (isStopped() || !telegram.ready()) throw new InterruptedException();
@@ -345,18 +345,24 @@ public final class SyncWorker extends Worker {
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(entry.mime())) {
                     directories.add(new Directory(entry.id(), path + "/"));
                 } else if (Documents.mediaType(entry.mime(), entry.name()) != null) {
-                    entries.add(new java.util.AbstractMap.SimpleImmutableEntry<>(path, entry));
-                    run.discovered(folder.chat());
+                    entries.put(path, entry);
                 }
             }
         }
-        run.scanned(folder.chat(), folder.uri(), entries.stream().map(item -> localMedia(item.getValue()))
+        return entries;
+    }
+
+    private int syncFolder(Telegram telegram, BackupStore store, BackupStore.Folder folder,
+                           CloudIndex index, Dashboard.Run run) throws Exception {
+        var entries = scanFolder(telegram, folder);
+        run.scanned(folder.chat(), folder.uri(), entries.values().stream().map(SyncWorker::localMedia)
             .collect(java.util.stream.Collectors.toList()));
         DebugLog.event(getApplicationContext(), DebugLog.Event.BACKUP_DISCOVERED, entries.size());
         int count = 0;
         int failures = 0;
-        for (var item : entries) {
+        for (var item : entries.entrySet()) {
             if (isStopped() || !telegram.ready()) throw new InterruptedException();
+            run.discovered(folder.chat());
             Documents.Entry entry = item.getValue();
             String uri = entry.uri().toString();
             try {
@@ -386,6 +392,10 @@ public final class SyncWorker extends Worker {
             throws Exception {
         int count = 0;
         int errors = 0;
+        var entries = scanFolder(telegram, folder);
+        DebugLog.event(getApplicationContext(), DebugLog.Event.RETRY_SOURCE_SCAN, entries.size());
+        run.scanned(folder.chat(), folder.uri(), entries.values().stream().map(SyncWorker::localMedia)
+            .collect(java.util.stream.Collectors.toList()));
         for (Dashboard.Failure failure : failures) {
             if (isStopped() || !telegram.ready()) throw new InterruptedException();
             run.discovered(folder.chat());
@@ -398,7 +408,10 @@ public final class SyncWorker extends Worker {
                     record(run, folder.chat(), failure.uri(), Outcome.SKIPPED);
                     continue;
                 }
-                Documents.Entry entry = Documents.picked(getApplicationContext().getContentResolver(), uri);
+                Documents.Entry entry = entries.get(failure.path());
+                if (entry == null) {
+                    throw new IOException("File is missing from the linked folder. Check that it still exists.");
+                }
                 Outcome outcome = Documents.mediaType(entry.mime(), entry.name()) == null ? Outcome.SKIPPED
                     : syncFile(telegram, store, folder.chat(), folder.owner(), entry, failure.path(), null, index, run);
                 record(run, folder.chat(), failure.uri(), outcome);

@@ -35,6 +35,9 @@ final class TransferLimits {
         if (detail instanceof InterruptedException) return "The operation was interrupted.";
         String raw = detail.getMessage();
         if (raw == null || raw.trim().isEmpty()) return "The operation failed without an error message.";
+        if (raw.startsWith("Failed to determine if ")) {
+            return "Android could not verify access to this file. Check the linked folder and retry.";
+        }
         if (detail instanceof Telegram.RateWaitException) return raw;
         if (detail instanceof Telegram.ApiException api) {
             String key = raw.toUpperCase(Locale.ROOT);

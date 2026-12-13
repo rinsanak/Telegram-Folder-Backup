@@ -14,6 +14,15 @@ import java.util.Base64;
 import java.util.Locale;
 
 final class MediaCaption {
+    static org.drinkless.tdlib.TdApi.FormattedText forTelegram(String caption) {
+        int metadataEnd = caption.lastIndexOf("\nCaptured ");
+        if (metadataEnd < 0) metadataEnd = caption.length();
+        var entities = metadataEnd == 0 ? new org.drinkless.tdlib.TdApi.TextEntity[0]
+            : new org.drinkless.tdlib.TdApi.TextEntity[]{new org.drinkless.tdlib.TdApi.TextEntity(
+                0, metadataEnd, new org.drinkless.tdlib.TdApi.TextEntityTypeSpoiler())};
+        return new org.drinkless.tdlib.TdApi.FormattedText(caption, entities);
+    }
+
     private static final String PREFIX = "tk1:";
     private static final DateTimeFormatter EXIF_DATE = DateTimeFormatter.ofPattern(
         "uuuu:MM:dd HH:mm:ss", Locale.ROOT).withResolverStyle(ResolverStyle.STRICT);

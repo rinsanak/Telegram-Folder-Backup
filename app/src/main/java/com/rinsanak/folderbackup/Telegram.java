@@ -195,7 +195,9 @@ final class Telegram {
         CompletableFuture<T> future = new CompletableFuture<>();
         if (operation instanceof TdApi.SendMessage || operation instanceof TdApi.ResendMessages) waitForSendSlot();
         var operationType = operation.getClass();
-        DebugLog.telegram(context, DebugLog.Event.TELEGRAM_REQUEST_STARTED, operationType, null);
+        long started = android.os.SystemClock.elapsedRealtime();
+        boolean download = operation instanceof TdApi.DownloadFile;
+        if (!download) DebugLog.telegram(context, DebugLog.Event.TELEGRAM_REQUEST_STARTED, operationType, null);
         client.send(operation, result -> {
             if (result instanceof TdApi.Error e) {
                 rememberRateLimit(e);
@@ -207,10 +209,14 @@ final class Telegram {
         });
         try {
             T value = future.get(timeoutSeconds, TimeUnit.SECONDS);
-            DebugLog.telegram(context, DebugLog.Event.TELEGRAM_REQUEST_FINISHED, operationType, null);
+            long elapsed = android.os.SystemClock.elapsedRealtime() - started;
+            if (!download || elapsed >= 1000) {
+                DebugLog.telegram(context, DebugLog.Event.TELEGRAM_REQUEST_FINISHED, operationType, null, elapsed);
+            }
             return value;
         } catch (Exception e) {
-            DebugLog.telegram(context, DebugLog.Event.TELEGRAM_REQUEST_FAILED, operationType, e);
+            DebugLog.telegram(context, DebugLog.Event.TELEGRAM_REQUEST_FAILED, operationType, e,
+                android.os.SystemClock.elapsedRealtime() - started);
             throw e;
         }
     }
@@ -264,7 +270,7 @@ final class Telegram {
                 pending = request(new TdApi.SendMessage(chat, null, null, options, null,
                     new TdApi.InputMessageDocument(new TdApi.InputDocument(
                         source, thumbnail, true),
-                        new TdApi.FormattedText(caption, new TdApi.TextEntity[0]))), 45);
+                        MediaCaption.forTelegram(caption))), 45);
             }
             recordPending.accept(pending.id);
             if (pending.sendingState == null) return pending;

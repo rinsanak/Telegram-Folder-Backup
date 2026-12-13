@@ -233,20 +233,19 @@ public final class MainActivity extends Activity {
     private void backup() {
         LinearLayout intro = card();
         intro.addView(text("Back up your folders", 23, INK, true));
-        intro.addView(text("Back up photos and videos from device folders and all their subfolders.", 15, MUTED, false));
-        LinearLayout actions = new LinearLayout(this);
-        actions.setGravity(Gravity.CENTER_VERTICAL);
-        addHomeIcon(actions, R.drawable.ic_folder_phone, "Add phone folder", this::chooseFolder);
-        addHomeIcon(actions, R.drawable.ic_folder_new, "Create empty folder", () ->
-            folderName("Create Telegram folder", "", name -> addFolder(null, name, owner)));
-        addHomeIcon(actions, R.drawable.ic_upload_all, "Upload all now", () -> {
+        intro.addView(button("Back up now", BLUE, Color.WHITE, () -> {
             requestNotifications();
             SyncWorker.enqueue(this);
             toast("Backup queued for all selected folders");
-        });
-        addHomeIcon(actions, R.drawable.ic_backup_stats, "Backup dashboard", this::openDashboard);
-        addHomeIcon(actions, R.drawable.ic_backup_link, "Reconnect existing backup", this::chooseReconnectAlbum);
-        intro.addView(actions);
+        }));
+        intro.addView(button("Add phone folder", TINT, BLUE, this::chooseFolder));
+        intro.addView(button("Backup activity", TINT, BLUE, this::openDashboard));
+        intro.addView(button("Folder options", TINT, BLUE, () ->
+            new AlertDialog.Builder(this).setItems(new String[]{"Create empty folder", "Reconnect existing backup"},
+                (dialog, choice) -> {
+                    if (choice == 0) folderName("Create Telegram folder", "", name -> addFolder(null, name, owner));
+                    else chooseReconnectAlbum();
+                }).show()));
         body.addView(intro);
         long delay = Telegram.waitSeconds(this);
         if (delay > 0) body.addView(text(new Telegram.RateWaitException(delay).getMessage(), 14, MUTED, false));
@@ -269,16 +268,13 @@ public final class MainActivity extends Activity {
             row.addView(text(folder.name(), 19, INK, true));
             Dashboard.LocalCounts totals = counts.get(folder.chat());
             if (totals != null) row.addView(text(totals.summary(), 15, INK, false));
-            else if (folder.linked()) row.addView(text("Photo and upload counts appear after the first scan.", 14, MUTED, false));
-            row.addView(text(folder.status(), 14, MUTED, false));
             var failed = failures.get(folder.chat());
             if (failed != null && !failed.isEmpty()) {
-                String reason = failed.get(0).reason();
-                var line = text(failed.size() + " failed · " + reason, 14, 0xffa42839, false);
-                line.setMaxLines(3);
-                line.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                row.addView(line);
-                row.addView(iconButton(R.drawable.ic_warning, "View failed files and reasons", this::openDashboard));
+                row.addView(text(failed.size() + (failed.size() == 1 ? " item needs attention"
+                    : " items need attention"), 14, 0xffa42839, false));
+                row.addView(button("View failed files", TINT, BLUE, this::openDashboard));
+            } else {
+                row.addView(text(folder.status(), 14, MUTED, false));
             }
             row.setContentDescription("Open " + folder.name());
             row.setOnClickListener(view -> {
@@ -292,10 +288,6 @@ public final class MainActivity extends Activity {
             });
             body.addView(row);
         }
-    }
-
-    private void addHomeIcon(LinearLayout row, int icon, String name, Runnable action) {
-        row.addView(iconButton(icon, name, action), new LinearLayout.LayoutParams(0, dp(48), 1));
     }
 
     private void openDashboard() {

@@ -1,8 +1,6 @@
 package com.rinsanak.folderbackup;
 
 import android.app.AlertDialog;
-import android.content.Intent;
-import android.content.ContentValues;
 import android.graphics.Color;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -10,12 +8,10 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
-import android.webkit.MimeTypeMap;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
-import androidx.core.content.FileProvider;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -236,7 +232,7 @@ final class Archive {
                     List<ArchiveMedia> undated = media.stream().filter(ArchiveMedia::canReadDate)
                         .collect(Collectors.toList());
                     if (!undated.isEmpty()) addDateReader(body, token, owner, undated);
-                    renderPage(body, token, media, 0);
+                    renderPage(body, token, owner, media, 0);
                 });
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
@@ -333,7 +329,7 @@ final class Archive {
         cancelOnExit(token, readDates);
     }
 
-    private void renderPage(LinearLayout body, int token, List<ArchiveMedia> media, int start) {
+    private void renderPage(LinearLayout body, int token, long owner, List<ArchiveMedia> media, int start) {
         int end = Math.min(start + PAGE_SIZE, media.size());
         for (int index = start; index < end; index += 2) {
             LinearLayout row = new LinearLayout(activity);
@@ -346,7 +342,7 @@ final class Archive {
                     break;
                 }
                 ArchiveMedia entry = media.get(column);
-                LinearLayout tile = tile(entry, token);
+                LinearLayout tile = tile(entry, token, owner);
                 tiles.put(entry.media().id(), tile);
                 row.addView(tile, cell);
             }
@@ -355,13 +351,13 @@ final class Archive {
             var more = activity.iconButton(R.drawable.ic_archive_more, "Show more files", () -> {});
             more.setOnClickListener(view -> {
                 body.removeView(view);
-                renderPage(body, token, media, end);
+                renderPage(body, token, owner, media, end);
             });
             body.addView(more);
         }
     }
 
-    private LinearLayout tile(ArchiveMedia archiveEntry, int token) {
+    private LinearLayout tile(ArchiveMedia archiveEntry, int token, long owner) {
         AlbumFiles.Media entry = archiveEntry.media();
         TdApi.Document document = entry.document();
         LinearLayout tile = activity.card();
@@ -378,14 +374,15 @@ final class Archive {
         tile.addView(activity.text(date, 13, MainActivity.MUTED, false));
         tile.setContentDescription(document.fileName + " · " + label + " · " + date);
         tile.setOnClickListener(view -> {
-            if (selected.isEmpty()) open(document);
+            if (selected.isEmpty()) open(document, () -> downloadToPhone(owner, entry));
             else toggle(entry);
         });
         tile.setOnLongClickListener(view -> {
             new AlertDialog.Builder(activity)
-                .setItems(new String[]{"Select", "Download"}, (dialog, which) -> {
+                .setItems(new String[]{selected.containsKey(entry.id()) ? "Deselect" : "Select",
+                    "Download to phone"}, (dialog, which) -> {
                     if (which == 0) toggle(entry);
-                    else downloadToPhone(document);
+                    else downloadToPhone(owner, entry);
                 }).show();
             return true;
         });
@@ -782,56 +779,63 @@ final class Archive {
     }
 
     private void open(TdApi.Document document) {
-        if ("Video".equals(Documents.mediaType(document.mimeType, document.fileName))) {
-            quickVideo.show(document, () -> openOriginal(document));
-        } else openOriginal(document);
+        open(document, null);
     }
 
-    private void openOriginal(TdApi.Document document) {
-        activity.toast("Downloading " + document.fileName);
+    private void open(TdApi.Document document, Runnable download) {
+        if ("Video".equals(Documents.mediaType(document.mimeType, document.fileName))) {
+            quickVideo.show(document, download);
+        } else previewPhoto(document);
+    }
+
+    private void previewPhoto(TdApi.Document document) {
+        activity.toast("Loading preview…");
         activity.background(() -> {
-            TdApi.File file = telegram.request(new TdApi.DownloadFile(document.document.id, 32, 0, 0, true), 900);
-            if (!file.local.isDownloadingCompleted) throw new java.io.IOException("Download did not finish.");
-            Uri uri = FileProvider.getUriForFile(activity, BuildConfig.APPLICATION_ID + ".files",
-                new File(file.local.path));
-            String mime = document.mimeType;
-            if (mime == null || mime.isEmpty() || mime.equals("application/octet-stream")) {
-                String extension = MimeTypeMap.getFileExtensionFromUrl(Uri.encode(document.fileName));
-                mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension.toLowerCase(Locale.ROOT));
+            TdApi.File original = telegram.request(new TdApi.GetFile(document.document.id), 15);
+            Bitmap bitmap;
+            try {
+                TdApi.File file = telegram.request(new TdApi.DownloadFile(original.id, 32, 0, 0, true), 900);
+                if (!file.local.isDownloadingCompleted) throw new IOException("Preview download did not finish.");
+                var options = new BitmapFactory.Options();
+                options.inJustDecodeBounds = true;
+                BitmapFactory.decodeFile(file.local.path, options);
+                options.inSampleSize = 1;
+                while (Math.max(options.outWidth, options.outHeight) / options.inSampleSize > 1800) {
+                    options.inSampleSize *= 2;
+                }
+                options.inJustDecodeBounds = false;
+                bitmap = BitmapFactory.decodeFile(file.local.path, options);
+                if (bitmap == null) throw new IOException("Android could not display this photo.");
+            } finally {
+                if (!original.local.isDownloadingCompleted
+                        && !original.local.isDownloadingActive) {
+                    try {
+                        telegram.request(new TdApi.DeleteFile(original.id), 15);
+                    } catch (Exception e) {
+                        DebugLog.failure(activity, DebugLog.Event.PREVIEW_CACHE_CLEANUP_FAILED, e);
+                    }
+                }
             }
-            Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime == null ? "*/*" : mime)
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             activity.runOnUiThread(() -> {
-                if (activity.isDestroyed()) return;
-                try { activity.startActivity(view); }
-                catch (android.content.ActivityNotFoundException e) { activity.toast("No app is installed to open this file type."); }
+                if (activity.isDestroyed() || activity.isFinishing()) {
+                    bitmap.recycle();
+                    return;
+                }
+                ImageView image = new ImageView(activity);
+                image.setAdjustViewBounds(true);
+                image.setMaxHeight(activity.getResources().getDisplayMetrics().heightPixels * 3 / 4);
+                image.setImageBitmap(bitmap);
+                new AlertDialog.Builder(activity).setView(image)
+                    .setPositiveButton("Close", null)
+                    .setOnDismissListener(dialog -> {
+                        image.setImageDrawable(null);
+                        bitmap.recycle();
+                    }).show();
             });
         });
-    private void downloadToPhone(TdApi.Document document) {
-        activity.toast("Downloading " + document.fileName);
-        activity.background(() -> {
-            try {
-                TdApi.File file = telegram.request(new TdApi.DownloadFile(document.document.id, 32, 0, 0, true), 900);
-                if (!file.local.isDownloadingCompleted) throw new IOException("Download did not finish.");
-                ContentValues values = new ContentValues();
-                values.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, document.fileName);
-                values.put(android.provider.MediaStore.Downloads.MIME_TYPE,
-                    document.mimeType == null ? "application/octet-stream" : document.mimeType);
-                values.put(android.provider.MediaStore.Downloads.RELATIVE_PATH, "Download/TeleKeep");
-                Uri target = activity.getContentResolver().insert(
-                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                if (target == null) throw new IOException("Could not create phone download.");
-                try (java.io.InputStream input = new java.io.FileInputStream(file.local.path);
-                     java.io.OutputStream output = activity.getContentResolver().openOutputStream(target)) {
-                    if (output == null) throw new IOException("Could not open phone download.");
-                    byte[] buffer = new byte[8192];
-                    int read;
-                    while ((read = input.read(buffer)) >= 0) output.write(buffer, 0, read);
-                }
-                activity.toast("Saved to Download/TeleKeep");
-            } catch (Exception e) {
-                activity.toast("Download failed: " + MainActivity.error(e));
-            }
-        });
+    }
+
+    private void downloadToPhone(long owner, AlbumFiles.Media entry) {
+        activity.recovery.chooseRestore(owner, entry.chat(), entry.album(), List.of(entry));
     }
 }

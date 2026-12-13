@@ -58,6 +58,7 @@ final class QuickVideo {
         private final SeekBar seek;
         private final android.widget.Button toggle;
         private final RangeSource source;
+        private final TdApi.File original;
         private MediaPlayer player;
         private volatile boolean closed;
         private boolean prepared;
@@ -73,6 +74,7 @@ final class QuickVideo {
         private Runnable fallback;
 
         Session(TdApi.Document document, Runnable openOriginal) {
+            original = document.document;
             thread.start();
             playback = new Handler(thread.getLooper());
             source = new RangeSource(telegram, document.document, buffering -> {
@@ -116,10 +118,13 @@ final class QuickVideo {
                 }
             });
 
-            dialog = new AlertDialog.Builder(activity).setTitle(document.fileName)
+            var builder = new AlertDialog.Builder(activity).setTitle(document.fileName)
                 .setView(layout)
-                .setNeutralButton("Download original", (d, which) -> fallback = openOriginal)
-                .setPositiveButton("Close", null).create();
+                .setPositiveButton("Close", null);
+            if (openOriginal != null) {
+                builder.setNeutralButton("Download to phone", (d, which) -> fallback = openOriginal);
+            }
+            dialog = builder.create();
             dialog.setOnDismissListener(d -> stop());
             surface.getHolder().addCallback(new SurfaceHolder.Callback() {
                 @Override public void surfaceCreated(SurfaceHolder holder) {
@@ -294,7 +299,7 @@ final class QuickVideo {
             ui.post(() -> {
                 if (closed) return;
                 ui.removeCallbacks(openTimeout);
-                status.setText("Quick play is unavailable for this video. Download the original to open it.");
+                status.setText("This video could not be previewed.");
                 toggle.setEnabled(false);
                 seek.setEnabled(false);
                 surface.setKeepScreenOn(false);
@@ -318,6 +323,15 @@ final class QuickVideo {
             ui.removeCallbacksAndMessages(null);
             playback.post(() -> {
                 releasePlayer();
+                if (!original.local.isDownloadingCompleted && !original.local.isDownloadingActive
+                        && current == null) {
+                    try {
+                        telegram.request(new TdApi.CancelDownloadFile(original.id, false), 15);
+                        telegram.request(new TdApi.DeleteFile(original.id), 15);
+                    } catch (Exception e) {
+                        DebugLog.failure(activity, DebugLog.Event.PREVIEW_CACHE_CLEANUP_FAILED, e);
+                    }
+                }
                 thread.quitSafely();
                 if (fallback != null) ui.post(() -> {
                     if (!activity.isDestroyed() && !activity.isFinishing()) fallback.run();
