@@ -307,6 +307,17 @@ public final class MainActivity extends Activity {
             int failed = failures.getOrDefault(folder.chat(), 0);
             description.addView(text(failed > 0 ? failed + " failed" : folder.status(),
                 13, failed > 0 ? 0xffa42839 : MUTED, false));
+            var enabled = new android.widget.Switch(this);
+            enabled.setChecked(folderEnabled(folder.chat()));
+            enabled.setContentDescription((enabled.isChecked() ? "Disable " : "Enable ") + folder.name());
+            enabled.setOnCheckedChangeListener((button, checked) -> {
+                telegram.settings().edit().putBoolean(folderPreference(folder.chat()), checked).apply();
+                button.setContentDescription((checked ? "Disable " : "Enable ") + folder.name());
+                SyncWorker.stop(this);
+                if (checked && !telegram.settings().getBoolean("paused", false)) SyncWorker.schedule(this, true);
+                toast(checked ? "Folder backup enabled" : "Folder backup disabled");
+            });
+            line.addView(enabled, new LinearLayout.LayoutParams(-2, -2));
             if (failed > 0) {
                 Button retry = button("Retry", TINT, BLUE, () -> {
                     requestNotifications();
@@ -329,6 +340,11 @@ public final class MainActivity extends Activity {
             });
             body.addView(row);
         }
+    }
+
+    private static String folderPreference(long chat) { return "folder_enabled_" + chat; }
+    private boolean folderEnabled(long chat) {
+        return telegram.settings().getBoolean(folderPreference(chat), true);
     }
 
     private void showFolderOptions(BackupStore.Folder folder, int failed) {

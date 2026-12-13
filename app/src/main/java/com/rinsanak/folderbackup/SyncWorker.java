@@ -239,7 +239,7 @@ public final class SyncWorker extends Worker {
                             run.finish("Backup will continue in the next run");
                             return Result.retry();
                         }
-                        if (!folder.linked()) continue;
+                        if (!folder.linked() || !folderEnabled(folder.chat())) continue;
                         var targets = failedItems.stream().filter(f -> !f.pick() && f.chat() == folder.chat())
                             .collect(java.util.stream.Collectors.toList());
                         if (retryOnly && targets.isEmpty()) continue;
@@ -408,7 +408,7 @@ public final class SyncWorker extends Worker {
             var folders = store.folders(owner);
             var cloud = new CloudIndex(telegram, store, owner, folders);
             for (BackupStore.Folder folder : folders) {
-                if (!folder.linked()) continue;
+                if (!folder.linked() || !folderEnabled(folder.chat())) continue;
                 try {
                     var entries = scanFolder(folder);
                     store.recordLinkedScan(owner, folder.chat(), folder.uri(), entries.values().stream()
@@ -518,6 +518,10 @@ public final class SyncWorker extends Worker {
         }
         if (failures > 0) throw new IOException(failures + " files failed");
         return count;
+    }
+
+    private boolean folderEnabled(long chat) {
+        return telegram.settings().getBoolean("folder_enabled_" + chat, true);
     }
 
     private int retryFiles(Telegram telegram, BackupStore store, BackupStore.Folder folder,
