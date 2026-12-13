@@ -105,8 +105,9 @@ jobs:
           ./gradlew --no-daemon :app:assembleRelease
           cp app/build/outputs/apk/release/app-release.apk FolderBackup.apk
           apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
-          "$apksigner" verify --verbose --print-certs FolderBackup.apk
-          apk_fingerprint=$("$apksigner" verify --print-certs FolderBackup.apk | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+          signature_report=$("$apksigner" verify --verbose --print-certs FolderBackup.apk)
+          printf '%s\n' "$signature_report"
+          apk_fingerprint=$(printf '%s\n' "$signature_report" | sed -nE 's/^(Signer #[0-9]+|V[0-9.]+ Signer:?) certificate SHA-256 digest: ([[:xdigit:]]{64})$/\2/p' | sort -u)
           key_fingerprint=$(keytool -exportcert -keystore "$BACKUP_KEYSTORE" -alias folder-backup \
             -storepass:env BACKUP_KEY_PASSWORD | sha256sum | cut -d' ' -f1)
           test "$apk_fingerprint" = "$key_fingerprint"
