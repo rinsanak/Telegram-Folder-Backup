@@ -2,11 +2,9 @@ package com.rinsanak.folderbackup;
 
 import android.app.DatePickerDialog;
 import android.content.Context;
-import android.graphics.Color;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
-import android.text.format.DateFormat;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.widget.ArrayAdapter;
@@ -16,13 +14,11 @@ import android.widget.LinearLayout;
 import android.widget.Spinner;
 import android.widget.TextView;
 import java.math.BigDecimal;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
-import java.util.Date;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -39,14 +35,14 @@ final class GallerySearch {
         boolean includes(long millis) {
             if (from == null && through == null) return true;
             if (millis <= 0) return false;
-            LocalDate date = new Date(millis).toInstant().atZone(zone).toLocalDate();
+            LocalDate date = Instant.ofEpochMilli(millis).atZone(zone).toLocalDate();
             return (from == null || !date.isBefore(from)) && (through == null || !date.isAfter(through));
         }
     }
 
     private record Filters(String query, String type, Long album, DateRange uploaded, DateRange captured,
                            BigDecimal minimumBytes, BigDecimal maximumBytes) {
-        boolean matches(Result entry) {
+        boolean matches(ArchiveMedia entry) {
             if (type != null && !type.equals(entry.media().type())) return false;
             if (!uploaded.includes(entry.uploaded()) || !captured.includes(entry.captured())) return false;
             if (minimumBytes != null || maximumBytes != null) {
@@ -63,8 +59,6 @@ final class GallerySearch {
             return value != null && value.toLowerCase(Locale.ROOT).contains(query);
         }
     }
-
-    private record Result(AlbumFiles.Media media, String path, long uploaded, long captured) {}
 
     static void show(MainActivity activity, LinearLayout body, int token, long owner,
                      Map<Long, String> albums, AlbumFiles files, Consumer<TdApi.Document> open) {
@@ -110,16 +104,23 @@ final class GallerySearch {
             return true;
         });
         controls.addView(query);
-        controls.addView(activity.button("Search", MainActivity.BLUE, Color.WHITE, this::start));
+        LinearLayout actions = new LinearLayout(activity);
+        actions.addView(activity.iconButton(R.drawable.ic_archive_search, "Search", this::start));
         LinearLayout filters = activity.column();
         filters.setVisibility(View.GONE);
-        Button toggle = activity.button("Show filters", MainActivity.TINT, MainActivity.BLUE, () -> {});
+        var toggle = activity.iconButton(R.drawable.ic_archive_filter, "Show filters", () -> {});
+        var toggleParams = (LinearLayout.LayoutParams) toggle.getLayoutParams();
+        toggleParams.setMarginStart(activity.dp(6));
         toggle.setOnClickListener(view -> {
             boolean visible = filters.getVisibility() == View.VISIBLE;
             filters.setVisibility(visible ? View.GONE : View.VISIBLE);
-            toggle.setText(visible ? "Show filters" : "Hide filters");
+            String label = visible ? "Show filters" : "Hide filters";
+            toggle.setContentDescription(label);
+            toggle.setTooltipText(label);
+            toggle.setSelected(!visible);
         });
-        controls.addView(toggle);
+        actions.addView(toggle);
+        controls.addView(actions);
         controls.addView(filters);
         type = selector(filters, "Media type", Arrays.asList("Photos and videos", "Photos", "Videos"));
         albumIds = new ArrayList<>(this.albums.keySet());
@@ -134,7 +135,7 @@ final class GallerySearch {
         maximum = field("Maximum file size (MiB)", decimal);
         filters.addView(minimum);
         filters.addView(maximum);
-        filters.addView(activity.button("Clear filters", MainActivity.TINT, MainActivity.BLUE, () -> {
+        filters.addView(activity.iconButton(R.drawable.ic_archive_clear, "Clear filters", () -> {
             type.setSelection(0);
             album.setSelection(0);
             uploaded.clear();
@@ -281,22 +282,26 @@ final class GallerySearch {
     }
 
     private void scan(Filters active, int id) {
-        List<Result> matches = new ArrayList<>();
+        List<ArchiveMedia> matches = new ArrayList<>();
         List<String> issues = new ArrayList<>();
-        for (var entry : albums.entrySet()) {
-            if (active.album() != null && !active.album().equals(entry.getKey())) continue;
-            if (Thread.currentThread().isInterrupted()) return;
-            try {
-                scanAlbum(entry.getKey(), entry.getValue(), active, matches);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            } catch (Exception e) {
-                issues.add(entry.getValue() + " · " + MainActivity.error(e));
+        try (ArchiveMedia.Dates dates = new ArchiveMedia.Dates(activity, owner)) {
+            for (var entry : albums.entrySet()) {
+                if (active.album() != null && !active.album().equals(entry.getKey())) continue;
+                if (Thread.currentThread().isInterrupted()) return;
+                try {
+                    ArchiveMedia.scan(files, entry.getKey(), owner, entry.getValue(), dates, item -> {
+                        if (("Photo".equals(item.media().type()) || "Video".equals(item.media().type()))
+                                && active.matches(item)) matches.add(item);
+                    });
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                } catch (Exception e) {
+                    issues.add(entry.getValue() + " · " + MainActivity.error(e));
+                }
             }
         }
-        matches.sort(Comparator.comparingLong(Result::uploaded).reversed()
-            .thenComparing(result -> result.media().document().fileName, String.CASE_INSENSITIVE_ORDER));
+        matches.sort(ArchiveMedia.BY_CAPTURE_DATE);
         activity.runOnUiThread(() -> {
             if (!activity.visible(token) || id != request) return;
             status.setText(matches.isEmpty() ? (issues.isEmpty() ? "No matching media" : "No matches in the albums searched")
@@ -309,32 +314,10 @@ final class GallerySearch {
         });
     }
 
-    private void scanAlbum(long chat, String name, Filters active, List<Result> matches) throws Exception {
-        HashSet<Long> cursors = new HashSet<>();
-        HashSet<Long> matched = new HashSet<>();
-        long from = 0;
-        while (cursors.add(from)) {
-            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-            TdApi.FoundChatMessages page = files.page(chat, owner, from);
-            for (TdApi.Message message : page.messages) {
-                AlbumFiles.Media item = AlbumFiles.media(message, name);
-                if (item == null || (!"Photo".equals(item.type()) && !"Video".equals(item.type()))) continue;
-                TdApi.MessageDocument document = (TdApi.MessageDocument) message.content;
-                String caption = document.caption.text;
-                Result entry = new Result(item, MediaCaption.path(caption), message.date * 1000L,
-                    MediaCaption.capturedAt(caption));
-                if (active.matches(entry) && matched.add(item.id())) matches.add(entry);
-            }
-            from = page.nextFromMessageId;
-            if (from == 0) return;
-        }
-        throw new IllegalStateException("Telegram repeated a search page.");
-    }
-
-    private void display(List<Result> matches, int start) {
+    private void display(List<ArchiveMedia> matches, int start) {
         int end = Math.min(start + PAGE_SIZE, matches.size());
         for (int index = start; index < end; index++) {
-            Result result = matches.get(index);
+            ArchiveMedia result = matches.get(index);
             AlbumFiles.Media media = result.media();
             LinearLayout card = activity.card();
             card.addView(activity.text(media.document().fileName, 17, MainActivity.INK, true));
@@ -342,15 +325,16 @@ final class GallerySearch {
             if (result.path() != null && !result.path().trim().isEmpty()) {
                 card.addView(activity.text(result.path(), 14, MainActivity.MUTED, false));
             }
-            if (result.uploaded() > 0) card.addView(activity.text("Uploaded " + format(activity, result.uploaded()),
-                14, MainActivity.MUTED, false));
-            if (result.captured() > 0) card.addView(activity.text("Captured " + format(activity, result.captured()),
-                14, MainActivity.MUTED, false));
+            card.addView(activity.text(result.dateLabel(activity), 14, MainActivity.MUTED, false));
+            if (result.captured() > 0 && result.uploaded() > 0) {
+                card.addView(activity.text("Uploaded " + ArchiveMedia.formatDate(activity, result.uploaded()),
+                    14, MainActivity.MUTED, false));
+            }
             card.setOnClickListener(view -> open.accept(media.document()));
             results.addView(card);
         }
         if (end < matches.size()) {
-            Button more = activity.button("Show more results", MainActivity.TINT, MainActivity.BLUE, () -> {});
+            var more = activity.iconButton(R.drawable.ic_archive_more, "Show more results", () -> {});
             more.setOnClickListener(view -> {
                 results.removeView(more);
                 display(matches, end);
@@ -360,10 +344,6 @@ final class GallerySearch {
     }
 
     private static String format(Context context, LocalDate date) {
-        return format(context, date.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli());
-    }
-
-    private static String format(Context context, long millis) {
-        return DateFormat.getMediumDateFormat(context).format(new Date(millis));
+        return ArchiveMedia.formatDate(context, date.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli());
     }
 }

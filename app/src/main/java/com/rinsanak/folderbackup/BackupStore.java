@@ -5,10 +5,13 @@ import android.content.Context;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
+import android.database.sqlite.SQLiteStatement;
 import java.security.MessageDigest;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.drinkless.tdlib.TdApi;
 
 final class BackupStore extends SQLiteOpenHelper {
@@ -22,7 +25,7 @@ final class BackupStore extends SQLiteOpenHelper {
     record CopyChoice(long chat, String marker, String uri, String existing, int decision) {}
     record Receipt(long id, boolean sent) {}
 
-    BackupStore(Context context) { super(context, "backup.db", null, 3); }
+    BackupStore(Context context) { super(context, "backup.db", null, 4); }
 
     @Override public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE folder(uri TEXT NOT NULL, name TEXT NOT NULL, chat INTEGER NOT NULL,"
@@ -31,11 +34,13 @@ final class BackupStore extends SQLiteOpenHelper {
             + " id INTEGER NOT NULL, sent INTEGER NOT NULL, PRIMARY KEY(chat,marker))");
         createMediaTables(db);
         createCopyChoices(db);
+        createLinkedScans(db);
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
         if (oldVersion == 1) createMediaTables(db);
         if (oldVersion < 3) createCopyChoices(db);
+        if (oldVersion < 4) createLinkedScans(db);
     }
 
     private static void createMediaTables(SQLiteDatabase db) {
@@ -48,6 +53,14 @@ final class BackupStore extends SQLiteOpenHelper {
     private static void createCopyChoices(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE copy_choice(owner INTEGER NOT NULL,chat INTEGER NOT NULL,marker TEXT NOT NULL,"
             + " uri TEXT NOT NULL,existing TEXT NOT NULL,decision INTEGER NOT NULL,PRIMARY KEY(owner,chat,marker))");
+    }
+
+    private static void createLinkedScans(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE linked_scan(owner INTEGER NOT NULL,chat INTEGER NOT NULL,uri TEXT NOT NULL,"
+            + " scanned INTEGER NOT NULL,PRIMARY KEY(owner,chat))");
+        db.execSQL("CREATE TABLE linked_media(owner INTEGER NOT NULL,chat INTEGER NOT NULL,uri TEXT NOT NULL,"
+            + " type TEXT NOT NULL,size INTEGER NOT NULL,modified INTEGER NOT NULL,confirmed INTEGER NOT NULL,"
+            + " seen INTEGER NOT NULL,PRIMARY KEY(owner,chat,uri))");
     }
 
     void link(long owner, long chat, String name, String uri) {
@@ -63,8 +76,65 @@ final class BackupStore extends SQLiteOpenHelper {
                     new String[]{Long.toString(owner), Long.toString(chat)}) != 1) {
                 throw new IllegalStateException("This album belongs to a different account.");
             }
+            db.execSQL("DELETE FROM linked_media WHERE owner=? AND chat=? AND EXISTS"
+                + " (SELECT 1 FROM linked_scan WHERE owner=? AND chat=? AND uri<>?)",
+                new Object[]{owner, chat, owner, chat, uri});
+            db.execSQL("DELETE FROM linked_scan WHERE owner=? AND chat=? AND uri<>?",
+                new Object[]{owner, chat, uri});
             db.setTransactionSuccessful();
         } finally { db.endTransaction(); }
+    }
+
+    void recordLinkedScan(long owner, long chat, String treeUri, List<Dashboard.LocalMedia> media) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            try (Cursor folder = db.rawQuery("SELECT 1 FROM folder WHERE owner=? AND chat=? AND uri=?",
+                    new String[]{Long.toString(owner), Long.toString(chat), treeUri})) {
+                if (!folder.moveToFirst()) return;
+            }
+            db.execSQL("UPDATE linked_media SET seen=0 WHERE owner=? AND chat=?", new Object[]{owner, chat});
+            // Keep confirmations only for unchanged entries still present in the linked folder.
+            try (SQLiteStatement entry = db.compileStatement("INSERT OR REPLACE INTO linked_media"
+                    + " (owner,chat,uri,type,size,modified,confirmed,seen) VALUES (?1,?2,?3,?4,?5,?6,"
+                    + " COALESCE((SELECT confirmed FROM linked_media WHERE owner=?1 AND chat=?2 AND uri=?3"
+                    + " AND type=?4 AND size=?5 AND modified=?6),0),1)")) {
+                entry.bindLong(1, owner);
+                entry.bindLong(2, chat);
+                for (Dashboard.LocalMedia item : media) {
+                    entry.bindString(3, item.uri());
+                    entry.bindString(4, item.type());
+                    entry.bindLong(5, item.size());
+                    entry.bindLong(6, item.modified());
+                    entry.execute();
+                }
+            }
+            db.execSQL("DELETE FROM linked_media WHERE owner=? AND chat=? AND seen=0", new Object[]{owner, chat});
+            db.execSQL("INSERT OR REPLACE INTO linked_scan(owner,chat,uri,scanned) VALUES (?,?,?,?)",
+                new Object[]{owner, chat, treeUri, System.currentTimeMillis()});
+            db.setTransactionSuccessful();
+        } finally { db.endTransaction(); }
+    }
+
+    void confirmLinkedMedia(long owner, long chat, Dashboard.LocalMedia media) {
+        getWritableDatabase().execSQL("UPDATE linked_media SET confirmed=1 WHERE owner=? AND chat=? AND uri=?"
+            + " AND type=? AND size=? AND modified=? AND confirmed=0",
+            new Object[]{owner, chat, media.uri(), media.type(), media.size(), media.modified()});
+    }
+
+    Map<Long, Dashboard.LocalCounts> localCounts(long owner) {
+        Map<Long, Dashboard.LocalCounts> result = new LinkedHashMap<>();
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT s.chat,s.scanned,"
+                + " COUNT(CASE WHEN m.type='Photo' THEN 1 END),COUNT(CASE WHEN m.type='Video' THEN 1 END),"
+                + " COUNT(CASE WHEN m.type='Photo' AND m.confirmed=1 THEN 1 END),"
+                + " COUNT(CASE WHEN m.type='Video' AND m.confirmed=1 THEN 1 END)"
+                + " FROM linked_scan s JOIN folder f ON f.owner=s.owner AND f.chat=s.chat AND f.uri=s.uri"
+                + " LEFT JOIN linked_media m ON m.owner=s.owner AND m.chat=s.chat"
+                + " WHERE s.owner=? GROUP BY s.chat,s.scanned", new String[]{Long.toString(owner)})) {
+            while (c.moveToNext()) result.put(c.getLong(0), new Dashboard.LocalCounts(
+                c.getInt(2), c.getInt(3), c.getInt(4), c.getInt(5), c.getLong(1)));
+        }
+        return result;
     }
 
     int copyChoice(long owner, long chat, String marker) {

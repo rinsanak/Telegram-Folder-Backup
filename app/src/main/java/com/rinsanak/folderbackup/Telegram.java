@@ -21,6 +21,9 @@ final class Telegram {
     }
 
     private final Context context;
+    private final Object pacingLock = new Object();
+    private long nextSend;
+    private static final String WAIT_UNTIL = "upload_wait_until";
     private volatile Client client;
     private final ConcurrentHashMap<String, CompletableFuture<TdApi.Message>> uploads =
         new ConcurrentHashMap<>();
@@ -53,10 +56,54 @@ final class Telegram {
 
     boolean ready() { return state instanceof TdApi.AuthorizationStateReady; }
 
+    static long waitSeconds(Context context) {
+        long until = preferences(context).getLong(WAIT_UNTIL, 0);
+        return Math.max(0, (until - System.currentTimeMillis() + 999) / 1000);
+    }
+
+    private void rememberRateLimit(TdApi.Error error) {
+        long delay = TransferLimits.delaySeconds(error.code, error.message);
+        if (delay <= 0) return;
+        long until = System.currentTimeMillis() + delay * 1000;
+        synchronized (pacingLock) {
+            if (until > settings().getLong(WAIT_UNTIL, 0)) {
+                settings().edit().putLong(WAIT_UNTIL, until).apply();
+            }
+        }
+        DebugLog.event(context, DebugLog.Event.TELEGRAM_RATE_LIMIT, delay);
+    }
+
+    private void waitForSendSlot() throws Exception {
+        for (;;) {
+            long delay;
+            synchronized (pacingLock) {
+                long blocked = waitSeconds(context);
+                if (blocked > 0) throw new RateWaitException(blocked);
+                long now = android.os.SystemClock.elapsedRealtime();
+                delay = nextSend - now;
+                if (delay <= 0) {
+                    nextSend = now + 1200;
+                    return;
+                }
+            }
+            Thread.sleep(delay);
+        }
+    }
+
+    static final class RateWaitException extends Exception {
+        RateWaitException(long seconds) {
+            super("Telegram paused uploads. Retry after at least " + Math.max(1, (seconds + 59) / 60) + " min.");
+        }
+    }
+
     void authorize(TdApi.Function<?> function) {
         error = "";
+        DebugLog.telegram(context, DebugLog.Event.TELEGRAM_AUTH_REQUEST, function.getClass(), null);
         client.send(function, result -> {
-            if (result instanceof TdApi.Error e) error = e.message;
+            if (result instanceof TdApi.Error e) {
+                error = e.message;
+                DebugLog.telegram(context, DebugLog.Event.TELEGRAM_AUTH_FAILED, function.getClass(), new ApiException(e));
+            }
             stateListener.run();
         });
     }
@@ -92,6 +139,7 @@ final class Telegram {
     private void onUpdate(TdApi.Object update) {
         if (update instanceof TdApi.UpdateAuthorizationState auth) {
             state = auth.authorizationState;
+            DebugLog.telegram(context, DebugLog.Event.TELEGRAM_AUTH_STATE, state.getClass(), null);
             error = "";
             if (state instanceof TdApi.AuthorizationStateWaitTdlibParameters) submitParameters();
             if (state instanceof TdApi.AuthorizationStateClosed && !loggingOut) {
@@ -108,9 +156,13 @@ final class Telegram {
                 catch (RuntimeException ignored) { /* Progress is advisory. */ }
             }
         } else if (update instanceof TdApi.UpdateMessageSendSucceeded success) {
+            DebugLog.event(context, DebugLog.Event.TELEGRAM_UPLOAD_SENT);
             complete(success.message, null);
         } else if (update instanceof TdApi.UpdateMessageSendFailed failure) {
-            complete(failure.message, new ApiException(failure.error));
+            rememberRateLimit(failure.error);
+            var rejected = new ApiException(failure.error);
+            DebugLog.failure(context, DebugLog.Event.TELEGRAM_UPLOAD_FAILED, rejected);
+            complete(failure.message, rejected);
         }
     }
 
@@ -141,14 +193,26 @@ final class Telegram {
 
     <T extends TdApi.Object> T request(TdApi.Function<T> operation, int timeoutSeconds) throws Exception {
         CompletableFuture<T> future = new CompletableFuture<>();
+        if (operation instanceof TdApi.SendMessage || operation instanceof TdApi.ResendMessages) waitForSendSlot();
+        var operationType = operation.getClass();
+        DebugLog.telegram(context, DebugLog.Event.TELEGRAM_REQUEST_STARTED, operationType, null);
         client.send(operation, result -> {
-            if (result instanceof TdApi.Error e) future.completeExceptionally(new ApiException(e));
-            else {
+            if (result instanceof TdApi.Error e) {
+                rememberRateLimit(e);
+                future.completeExceptionally(new ApiException(e));
+            } else {
                 @SuppressWarnings("unchecked") T value = (T) result;
                 future.complete(value);
             }
         });
-        return future.get(timeoutSeconds, TimeUnit.SECONDS);
+        try {
+            T value = future.get(timeoutSeconds, TimeUnit.SECONDS);
+            DebugLog.telegram(context, DebugLog.Event.TELEGRAM_REQUEST_FINISHED, operationType, null);
+            return value;
+        } catch (Exception e) {
+            DebugLog.telegram(context, DebugLog.Event.TELEGRAM_REQUEST_FAILED, operationType, e);
+            throw e;
+        }
     }
 
     TdApi.Message sendDocument(long chat, String marker, String caption, TdApi.InputFile source,
@@ -178,6 +242,12 @@ final class Telegram {
             if (pending != null && pending.sendingState == null) return pending;
             if (pending != null && pending.sendingState instanceof TdApi.MessageSendingStateFailed failed) {
                 if (!failed.canRetry || failed.retryAfter > 0 || failed.requiredPaidMessageStarCount > 0) {
+                    if (failed.retryAfter > 0) {
+                        long until = System.currentTimeMillis() + (long) Math.ceil(failed.retryAfter * 1000);
+                        synchronized (pacingLock) {
+                            if (until > settings().getLong(WAIT_UNTIL, 0)) settings().edit().putLong(WAIT_UNTIL, until).apply();
+                        }
+                    }
                     throw new ApiException(failed.error);
                 }
                 TdApi.Messages resent = request(new TdApi.ResendMessages(chat,

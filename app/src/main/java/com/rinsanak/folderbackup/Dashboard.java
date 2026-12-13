@@ -28,12 +28,20 @@ final class Dashboard {
     static final String RETRY_TAG = "telekeep-retry-failed";
 
     record Failure(long chat, String uri, String path, boolean pick, String reason) {}
+    record LocalMedia(String uri, String type, long size, long modified) {}
+    record LocalCounts(int photos, int videos, int confirmedPhotos, int confirmedVideos, long scannedAt) {
+        String summary() {
+            return "Photos · " + confirmedPhotos + " of " + photos + " backed up\n"
+                + "Videos · " + confirmedVideos + " of " + videos + " backed up";
+        }
+    }
 
     private record Folder(long chat, String name, int total, int queued, int skipped, int sent,
                           int errors, int waiting, String active, String issue, String note, long uploaded, long uploadSize) {}
     private record Snapshot(String work, String kind, long started, long finished, String result,
                             List<Folder> folders, List<Failure> failures,
-                            Map<Long, BackupStore.Folder> configured, Map<Long, Integer> pendingPicks) {}
+                            Map<Long, BackupStore.Folder> configured, Map<Long, Integer> pendingPicks,
+                            Map<Long, LocalCounts> localCounts) {}
 
     private static final class Store extends SQLiteOpenHelper {
         Store(Context context) { super(context, "backup_dashboard.db", null, 1); }
@@ -58,6 +66,7 @@ final class Dashboard {
     static final class Run implements AutoCloseable {
         private final Store store;
         private final SQLiteDatabase db;
+        private final BackupStore linkedScans;
         private final long owner;
         private boolean finished;
         private boolean closed;
@@ -77,6 +86,7 @@ final class Dashboard {
             } finally {
                 db.endTransaction();
             }
+            linkedScans = new BackupStore(context);
         }
 
         void folder(long chat, String name) {
@@ -87,6 +97,14 @@ final class Dashboard {
         void discovered(long chat) {
             db.execSQL("UPDATE folder_progress SET total=total+1,queued=queued+1 WHERE owner=? AND chat=?",
                 new Object[]{owner, chat});
+        }
+
+        void scanned(long chat, String treeUri, List<LocalMedia> media) {
+            linkedScans.recordLinkedScan(owner, chat, treeUri, media);
+        }
+
+        void confirmed(long chat, LocalMedia media) {
+            linkedScans.confirmLinkedMedia(owner, chat, media);
         }
 
         void active(long chat, String path) {
@@ -160,7 +178,7 @@ final class Dashboard {
                 if (!finished) finish("Backup interrupted");
             } finally {
                 closed = true;
-                store.close();
+                try { linkedScans.close(); } finally { store.close(); }
             }
         }
     }
@@ -188,16 +206,18 @@ final class Dashboard {
     private static Snapshot snapshot(Context context, long owner) {
         Map<Long, BackupStore.Folder> configured = new LinkedHashMap<>();
         Map<Long, Integer> pendingPicks = new LinkedHashMap<>();
+        Map<Long, LocalCounts> localCounts;
         try (BackupStore store = new BackupStore(context)) {
             for (BackupStore.Folder folder : store.folders(owner)) configured.put(folder.chat(), folder);
             for (BackupStore.Pick pick : store.queued(owner)) pendingPicks.merge(pick.chat(), 1, Integer::sum);
+            localCounts = store.localCounts(owner);
         }
         String[] account = {Long.toString(owner)};
         try (Store store = new Store(context)) {
             SQLiteDatabase db = store.getReadableDatabase();
             try (Cursor run = db.rawQuery("SELECT work,kind,started,finished,result FROM runs WHERE owner=?", account)) {
                 if (!run.moveToFirst()) return new Snapshot(null, null, 0, 0, null,
-                    Collections.emptyList(), Collections.emptyList(), configured, pendingPicks);
+                    Collections.emptyList(), Collections.emptyList(), configured, pendingPicks, localCounts);
                 List<Folder> folders = new ArrayList<>();
                 try (Cursor row = db.rawQuery("SELECT chat,name,total,queued,skipped,sent,errors,waiting,active,issue,note,uploaded,upload_size"
                         + " FROM folder_progress WHERE owner=? ORDER BY name COLLATE NOCASE", account)) {
@@ -206,7 +226,7 @@ final class Dashboard {
                         row.getInt(7), row.getString(8), row.getString(9), row.getString(10), row.getLong(11), row.getLong(12)));
                 }
                 return new Snapshot(run.getString(0), run.getString(1), run.getLong(2), run.getLong(3),
-                    run.getString(4), folders, failures(db, account), configured, pendingPicks);
+                    run.getString(4), folders, failures(db, account), configured, pendingPicks, localCounts);
             }
         }
     }
@@ -283,16 +303,23 @@ final class Dashboard {
         for (Folder folder : snapshot.folders()) folders.put(folder.chat(), folder);
         for (Folder folder : folders.values()) {
             LinearLayout card = activity.card();
-            card.addView(activity.text(folder.name(), 18, MainActivity.INK, true));
+            BackupStore.Folder configured = snapshot.configured().get(folder.chat());
+            card.addView(activity.text(configured == null ? folder.name() : configured.name(),
+                18, MainActivity.INK, true));
+            if (configured != null && configured.linked()) {
+                LocalCounts counts = snapshot.localCounts().get(folder.chat());
+                card.addView(activity.text(counts == null ? "No completed phone folder scan yet" : counts.summary(),
+                    14, MainActivity.INK, false));
+                if (counts != null) card.addView(activity.text("Phone folder scanned "
+                    + formatTime(activity, counts.scannedAt()), 14, MainActivity.MUTED, false));
+            }
             boolean hasRun = snapshot.folders().stream().anyMatch(entry -> entry.chat() == folder.chat());
             int awaitingUpload = snapshot.pendingPicks().getOrDefault(folder.chat(), 0);
             if (hasRun) {
-                card.addView(activity.text(folder.total() + " found · "
+                card.addView(activity.text((active ? "Current run · " : "Last run · ") + folder.total() + " found · "
                     + folder.queued() + (active ? " queued" : " unprocessed")
                     + " · " + folder.skipped() + " skipped · " + folder.sent() + " sent · " + folder.errors() + " errors",
                     14, MainActivity.MUTED, false));
-            } else if (awaitingUpload == 0) {
-                card.addView(activity.text("Waiting for the next scan", 14, MainActivity.MUTED, false));
             }
             if (awaitingUpload > 0) card.addView(activity.text(awaitingUpload + " selected for upload",
                 14, MainActivity.MUTED, false));
@@ -309,7 +336,8 @@ final class Dashboard {
                         14, MainActivity.MUTED, false));
                 }
             }
-            if (folder.issue() != null) card.addView(activity.text(folder.issue(), 14, MainActivity.INK, false));
+            if (folder.issue() != null) card.addView(activity.text("Backup issue\n" + folder.issue(),
+                14, MainActivity.INK, false));
             if (folder.note() != null) card.addView(activity.text(folder.note(), 14, MainActivity.MUTED, false));
             target.addView(card);
         }
@@ -333,8 +361,9 @@ final class Dashboard {
         card.addView(retry);
         for (Failure failure : snapshot.failures()) {
             BackupStore.Folder folder = snapshot.configured().get(failure.chat());
-            card.addView(activity.text(failure.path() + (folder == null ? "" : " · " + folder.name())
-                + "\n" + failure.reason(), 14, MainActivity.MUTED, false));
+            card.addView(activity.text(failure.path() + (folder == null ? "" : " · " + folder.name()),
+                14, MainActivity.INK, true));
+            card.addView(activity.text(failure.reason(), 14, MainActivity.MUTED, false));
         }
     }
 

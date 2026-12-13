@@ -24,6 +24,7 @@ import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
+import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -63,6 +64,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
+        DebugLog.event(this, DebugLog.Event.APP_OPENED);
         if (saved != null) {
             mediaChat = saved.getLong("mediaChat");
             mediaOwner = saved.getLong("mediaOwner");
@@ -102,7 +104,13 @@ public final class MainActivity extends Activity {
         mediaIntake.tryShare();
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        DebugLog.event(this, DebugLog.Event.APP_RESUMED);
+    }
+
     @Override protected void onPause() {
+        DebugLog.event(this, DebugLog.Event.APP_PAUSED);
         if (archive != null) archive.pauseVideo();
         super.onPause();
     }
@@ -170,7 +178,16 @@ public final class MainActivity extends Activity {
         masthead.setGravity(Gravity.CENTER_VERTICAL);
         masthead.setPadding(dp(22), dp(12), dp(18), dp(8));
         masthead.addView(text("TeleKeep", 27, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
-        if (tab == 0) masthead.addView(iconButton(R.drawable.ic_update, "Check for app update", () -> Updates.check(this)));
+        boolean recording = DebugLog.isRecording(this);
+        ImageButton diagnostics = iconButton(recording ? R.drawable.ic_debug_stop : R.drawable.ic_debug_start,
+            recording ? "Stop recording and share diagnostic log" : "Record diagnostic log", this::toggleDiagnosticLog);
+        if (recording) diagnostics.setBackground(shape(0xfffde8e8, 14));
+        masthead.addView(diagnostics);
+        if (tab == 0) {
+            ImageButton update = iconButton(R.drawable.ic_update, "Check for app update", () -> Updates.check(this));
+            ((LinearLayout.LayoutParams) update.getLayoutParams()).leftMargin = dp(8);
+            masthead.addView(update);
+        }
         root.addView(masthead);
 
         scroll = new ScrollView(this);
@@ -184,17 +201,18 @@ public final class MainActivity extends Activity {
         navigation.setBackgroundColor(Color.WHITE);
         navigation.setPadding(dp(8), dp(7), dp(8), dp(7));
         String[] labels = {"Home", "Gallery", "Duplicates", "Settings"};
+        int[] icons = {R.drawable.ic_nav_home, R.drawable.ic_nav_gallery, R.drawable.ic_nav_duplicates, R.drawable.ic_nav_settings};
         for (int i = 0; i < labels.length; i++) {
             final int index = i;
-            Button item = button(labels[i], tab == i ? TINT : Color.WHITE, tab == i ? BLUE : MUTED, () -> {
+            ImageButton item = iconButton(icons[i], labels[i], () -> {
                 tab = index;
                 showingDashboard = false;
                 archive.closeAlbum();
                 render();
             });
-            item.setTextSize(12);
-            item.setSingleLine(true);
-            item.setPadding(dp(3), 0, dp(3), 0);
+            item.setSelected(tab == i);
+            item.setImageTintList(ColorStateList.valueOf(tab == i ? BLUE : MUTED));
+            item.setBackground(shape(tab == i ? TINT : Color.WHITE, 14));
             navigation.addView(item, new LinearLayout.LayoutParams(0, dp(48), 1));
         }
         root.addView(navigation);
@@ -202,7 +220,7 @@ public final class MainActivity extends Activity {
         else if (!telegram.ready()) signIn();
         else if (owner == 0) body.addView(text("Loading your Telegram account…", 16, MUTED, false));
         else if (tab == 0 && showingDashboard) {
-            body.addView(button("‹ Home", TINT, BLUE, () -> {
+            body.addView(iconButton(R.drawable.ic_back, "Back to Home", () -> {
                 showingDashboard = false;
                 render();
             }));
@@ -216,24 +234,32 @@ public final class MainActivity extends Activity {
         LinearLayout intro = card();
         intro.addView(text("Back up your folders", 23, INK, true));
         intro.addView(text("Back up photos and videos from device folders and all their subfolders.", 15, MUTED, false));
-        intro.addView(button("Add phone folder", BLUE, Color.WHITE, this::chooseFolder));
-        intro.addView(button("Create empty folder", TINT, BLUE, () ->
-            folderName("Create Telegram folder", "", name -> addFolder(null, name, owner))));
-        intro.addView(button("Upload all now", TINT, BLUE, () -> {
+        LinearLayout actions = new LinearLayout(this);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        addHomeIcon(actions, R.drawable.ic_folder_phone, "Add phone folder", this::chooseFolder);
+        addHomeIcon(actions, R.drawable.ic_folder_new, "Create empty folder", () ->
+            folderName("Create Telegram folder", "", name -> addFolder(null, name, owner)));
+        addHomeIcon(actions, R.drawable.ic_upload_all, "Upload all now", () -> {
             requestNotifications();
             SyncWorker.enqueue(this);
             toast("Backup queued for all selected folders");
-        }));
-        intro.addView(button("Backup dashboard", TINT, BLUE, () -> {
-            showingDashboard = true;
-            render();
-        }));
-        intro.addView(button("Reconnect existing backup", TINT, BLUE, this::chooseReconnectAlbum));
+        });
+        addHomeIcon(actions, R.drawable.ic_backup_stats, "Backup dashboard", this::openDashboard);
+        addHomeIcon(actions, R.drawable.ic_backup_link, "Reconnect existing backup", this::chooseReconnectAlbum);
+        intro.addView(actions);
         body.addView(intro);
+        long delay = Telegram.waitSeconds(this);
+        if (delay > 0) body.addView(text(new Telegram.RateWaitException(delay).getMessage(), 14, MUTED, false));
         List<BackupStore.Folder> folders;
+        java.util.Map<Long, Dashboard.LocalCounts> counts;
         try (BackupStore store = new BackupStore(this)) {
             folders = store.folders(owner);
+            counts = store.localCounts(owner);
             copyDecisions(store.copyChoices(owner), folders);
+        }
+        var failures = new java.util.HashMap<Long, java.util.ArrayList<Dashboard.Failure>>();
+        for (Dashboard.Failure item : Dashboard.failures(this, owner)) {
+            failures.computeIfAbsent(item.chat(), ignored -> new java.util.ArrayList<>()).add(item);
         }
         if (folders.isEmpty()) {
             body.addView(text("Select a folder to start your first backup.", 15, MUTED, false));
@@ -241,7 +267,19 @@ public final class MainActivity extends Activity {
         for (BackupStore.Folder folder : folders) {
             LinearLayout row = card();
             row.addView(text(folder.name(), 19, INK, true));
+            Dashboard.LocalCounts totals = counts.get(folder.chat());
+            if (totals != null) row.addView(text(totals.summary(), 15, INK, false));
+            else if (folder.linked()) row.addView(text("Photo and upload counts appear after the first scan.", 14, MUTED, false));
             row.addView(text(folder.status(), 14, MUTED, false));
+            var failed = failures.get(folder.chat());
+            if (failed != null && !failed.isEmpty()) {
+                String reason = failed.get(0).reason();
+                var line = text(failed.size() + " failed · " + reason, 14, 0xffa42839, false);
+                line.setMaxLines(3);
+                line.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                row.addView(line);
+                row.addView(iconButton(R.drawable.ic_warning, "View failed files and reasons", this::openDashboard));
+            }
             row.setContentDescription("Open " + folder.name());
             row.setOnClickListener(view -> {
                 tab = 1;
@@ -253,6 +291,34 @@ public final class MainActivity extends Activity {
                 return true;
             });
             body.addView(row);
+        }
+    }
+
+    private void addHomeIcon(LinearLayout row, int icon, String name, Runnable action) {
+        row.addView(iconButton(icon, name, action), new LinearLayout.LayoutParams(0, dp(48), 1));
+    }
+
+    private void openDashboard() {
+        tab = 0;
+        showingDashboard = true;
+        render();
+    }
+
+    private void toggleDiagnosticLog() {
+        try {
+            if (DebugLog.isRecording(this)) {
+                File exported = DebugLog.stop(this);
+                render();
+                DebugLog.share(this, exported);
+            } else {
+                DebugLog.start(this);
+                long account = owner;
+                io.execute(() -> DebugLog.snapshot(getApplicationContext(), account));
+                render();
+                toast("Recording TeleKeep diagnostics. Tap the stop icon to share.");
+            }
+        } catch (Exception e) {
+            toast(error(e));
         }
     }
 
@@ -694,12 +760,14 @@ public final class MainActivity extends Activity {
     void background(Operation task) {
         io.execute(() -> {
             try { task.run(); }
-            catch (Exception e) { toast(error(e)); }
+            catch (Exception e) {
+                DebugLog.failure(getApplicationContext(), DebugLog.Event.APP_OPERATION_FAILED, e);
+                toast(error(e));
+            }
         });
     }
 
     static String error(Exception e) {
-        Throwable cause = e.getCause() == null ? e : e.getCause();
-        return cause.getMessage() == null ? "The request timed out or was interrupted." : cause.getMessage();
+        return TransferLimits.explain(e);
     }
 }

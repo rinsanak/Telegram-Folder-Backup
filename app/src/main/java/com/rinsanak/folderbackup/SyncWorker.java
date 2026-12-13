@@ -38,7 +38,7 @@ public final class SyncWorker extends Worker {
     private static final String RETRY_ONLY = "retry_only";
     private static final String RETRY_PICKS_WORK = "telekeep-retry-pending-picks";
     private static final String RETRY_FAILURES_WORK = "telekeep-retry-failed-files";
-    private enum Outcome { SENT, SKIPPED, WAITING }
+    private enum Outcome { SENT, CONFIRMED, SKIPPED, WAITING }
     private record Directory(String id, String path) {}
     private static final ReentrantLock BACKUP_LOCK = new ReentrantLock();
     static final String DESCRIPTION = "Created by Telegram Folder Backup.";
@@ -46,6 +46,7 @@ public final class SyncWorker extends Worker {
     public SyncWorker(Context context, WorkerParameters parameters) { super(context, parameters); }
 
     static void enqueue(Context context) {
+        DebugLog.event(context, DebugLog.Event.BACKUP_ENQUEUED);
         Constraints network = new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build();
         WorkManager.getInstance(context).enqueueUniqueWork(SYNC, ExistingWorkPolicy.KEEP,
             new OneTimeWorkRequest.Builder(SyncWorker.class).setConstraints(network).build());
@@ -62,6 +63,7 @@ public final class SyncWorker extends Worker {
     }
 
     private static void enqueueImmediateRetry(Context context, String uniqueName, String mode) {
+        DebugLog.event(context, DebugLog.Event.BACKUP_ENQUEUED);
         Constraints network = new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build();
         var request = new OneTimeWorkRequest.Builder(SyncWorker.class).setConstraints(network)
             .setInputData(new Data.Builder().putBoolean(mode, true).build());
@@ -72,6 +74,7 @@ public final class SyncWorker extends Worker {
     static void enqueueDecisions(Context context) { enqueueSpecific(context, "decisions"); }
 
     private static void enqueueSpecific(Context context, String mode) {
+        DebugLog.event(context, DebugLog.Event.BACKUP_ENQUEUED);
         Constraints network = new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build();
         var request = new OneTimeWorkRequest.Builder(SyncWorker.class).setConstraints(network)
             .setInputData(new Data.Builder().putBoolean(mode, true).build());
@@ -82,6 +85,7 @@ public final class SyncWorker extends Worker {
     static void schedule(Context context, boolean enabled) {
         var manager = WorkManager.getInstance(context);
         if (enabled) {
+            DebugLog.event(context, DebugLog.Event.BACKUP_SCHEDULED);
             NetworkRequest wifi = new NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -130,9 +134,17 @@ public final class SyncWorker extends Worker {
         if (preferences.getInt("id", 0) == 0 || (automatic && preferences.getBoolean("paused", false))) {
             return Result.success();
         }
+        if (Telegram.waitSeconds(context) > 0) {
+            DebugLog.event(context, DebugLog.Event.BACKUP_DEFERRED);
+            return Result.retry();
+        }
         if (!BACKUP_LOCK.tryLock()) return automatic ? Result.success() : Result.retry();
         try {
-            return runBackup(context);
+            DebugLog.event(context, DebugLog.Event.BACKUP_STARTED, getRunAttemptCount());
+            Result result = runBackup(context);
+            DebugLog.event(context, result instanceof Result.Success ? DebugLog.Event.BACKUP_FINISHED
+                : DebugLog.Event.BACKUP_DEFERRED);
+            return result;
         } finally {
             BACKUP_LOCK.unlock();
         }
@@ -164,6 +176,10 @@ public final class SyncWorker extends Worker {
                 var index = new CloudIndex(telegram, store, owner, folders);
                 setForegroundAsync(notification("Preparing backups")).get(20, TimeUnit.SECONDS);
                 boolean retry = syncPicks(telegram, store, owner, index, run, retryOnly, failedItems);
+                if (Telegram.waitSeconds(context) > 0) {
+                    run.finish(MainActivity.error(new Telegram.RateWaitException(Telegram.waitSeconds(context))));
+                    return Result.retry();
+                }
                 if (!picksOnly) {
                     for (BackupStore.Folder folder : folders) {
                         if (!folder.linked()) continue;
@@ -173,6 +189,7 @@ public final class SyncWorker extends Worker {
                         run.folder(folder.chat(), folder.name());
                         if (isStopped() || !telegram.ready()) throw new InterruptedException();
                         try {
+                            DebugLog.event(context, DebugLog.Event.FOLDER_SCAN_STARTED);
                             validateGroup(telegram, folder.chat());
                             store.status(folder.chat(), "Scanning");
                             setForegroundAsync(notification(folder.name())).get(20, TimeUnit.SECONDS);
@@ -180,25 +197,30 @@ public final class SyncWorker extends Worker {
                                 ? retryFiles(telegram, store, folder, index, run, targets)
                                 : syncFolder(telegram, store, folder, index, run);
                             store.status(folder.chat(), count == 0 ? "Scan complete" : "Uploaded " + count + " new files");
+                            DebugLog.event(context, DebugLog.Event.FOLDER_SCAN_FINISHED, count);
                         } catch (InterruptedException e) {
                             throw e;
                         } catch (Exception e) {
+                            DebugLog.failure(context, DebugLog.Event.FOLDER_SCAN_FAILED, e);
                             String issue = MainActivity.error(e);
                             run.issue(folder.chat(), issue);
                             store.status(folder.chat(), issue);
                             retry = true;
-                            Throwable cause = e.getCause() == null ? e : e.getCause();
-                            if (cause instanceof Telegram.ApiException api && api.code == 429) break;
+                            if (TransferLimits.isRateLimited(e) || Telegram.waitSeconds(context) > 0) break;
                         }
                     }
                 }
-                run.finish(retry ? "Finished with failed files" : "Finished");
-                return retry && getRunAttemptCount() < 5 ? Result.retry() : Result.success();
+                long delay = Telegram.waitSeconds(context);
+                run.finish(delay > 0 ? new Telegram.RateWaitException(delay).getMessage()
+                    : retry ? "Finished with failed files" : "Finished");
+                return delay > 0 || (retry && getRunAttemptCount() < 5) ? Result.retry() : Result.success();
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            DebugLog.event(context, DebugLog.Event.BACKUP_CANCELLED);
             return Result.retry();
         } catch (Exception e) {
+            DebugLog.failure(context, DebugLog.Event.BACKUP_FAILED, e);
             return Result.retry();
         }
     }
@@ -250,12 +272,13 @@ public final class SyncWorker extends Worker {
                 throw e;
             } catch (Exception e) {
                 failed = true;
+                DebugLog.failure(getApplicationContext(), DebugLog.Event.UPLOAD_FAILED, e);
                 String issue = MainActivity.error(e);
                 run.failed(pick.chat(), pick.uri(), uri.getLastPathSegment(), true, issue);
                 store.status(pick.chat(), issue);
                 Throwable cause = e.getCause() == null ? e : e.getCause();
                 if (cause instanceof java.util.concurrent.TimeoutException ||
-                    (cause instanceof Telegram.ApiException api && api.code == 429)) break;
+                    TransferLimits.isRateLimited(e) || Telegram.waitSeconds(getApplicationContext()) > 0) break;
             }
         }
         return failed;
@@ -272,10 +295,21 @@ public final class SyncWorker extends Worker {
         return file;
     }
 
-    private static void record(Dashboard.Run run, long chat, String uri, Outcome outcome) {
+    private void record(Dashboard.Run run, long chat, String uri, Outcome outcome) {
         if (outcome == Outcome.SENT) run.sent(chat, uri);
         else if (outcome == Outcome.WAITING) run.waiting(chat, uri);
         else run.skipped(chat, uri);
+        DebugLog.event(getApplicationContext(), switch (outcome) {
+            case SENT -> DebugLog.Event.UPLOAD_SENT;
+            case CONFIRMED -> DebugLog.Event.UPLOAD_CONFIRMED;
+            case SKIPPED -> DebugLog.Event.UPLOAD_SKIPPED;
+            case WAITING -> DebugLog.Event.UPLOAD_WAITING;
+        });
+    }
+
+    private static Dashboard.LocalMedia localMedia(Documents.Entry entry) {
+        return new Dashboard.LocalMedia(entry.uri().toString(),
+            Documents.mediaType(entry.mime(), entry.name()), entry.size(), entry.modified());
     }
 
     static void validateGroup(Telegram telegram, long chatId) throws Exception {
@@ -317,6 +351,9 @@ public final class SyncWorker extends Worker {
                 }
             }
         }
+        run.scanned(folder.chat(), folder.uri(), entries.stream().map(item -> localMedia(item.getValue()))
+            .collect(java.util.stream.Collectors.toList()));
+        DebugLog.event(getApplicationContext(), DebugLog.Event.BACKUP_DISCOVERED, entries.size());
         int count = 0;
         int failures = 0;
         for (var item : entries) {
@@ -328,13 +365,15 @@ public final class SyncWorker extends Worker {
                 Outcome outcome = syncFile(telegram, store, folder.chat(), folder.owner(), entry,
                     item.getKey(), null, index, run);
                 record(run, folder.chat(), uri, outcome);
+                if (outcome == Outcome.SENT || outcome == Outcome.CONFIRMED) run.confirmed(folder.chat(), localMedia(entry));
                 if (outcome == Outcome.SENT) count++;
             } catch (InterruptedException e) {
                 throw e;
             } catch (Exception e) {
+                DebugLog.failure(getApplicationContext(), DebugLog.Event.UPLOAD_FAILED, e);
                 run.failed(folder.chat(), uri, item.getKey(), false, MainActivity.error(e));
                 Throwable cause = e.getCause() == null ? e : e.getCause();
-                if (cause instanceof Telegram.ApiException api && api.code == 429) throw e;
+                if (TransferLimits.isRateLimited(e) || Telegram.waitSeconds(getApplicationContext()) > 0) throw e;
                 if (cause instanceof java.util.concurrent.TimeoutException) throw e;
                 failures++;
             }
@@ -364,12 +403,15 @@ public final class SyncWorker extends Worker {
                 Outcome outcome = Documents.mediaType(entry.mime(), entry.name()) == null ? Outcome.SKIPPED
                     : syncFile(telegram, store, folder.chat(), folder.owner(), entry, failure.path(), null, index, run);
                 record(run, folder.chat(), failure.uri(), outcome);
+                if (outcome == Outcome.SENT || outcome == Outcome.CONFIRMED) run.confirmed(folder.chat(), localMedia(entry));
                 if (outcome == Outcome.SENT) count++;
             } catch (InterruptedException e) {
                 throw e;
             } catch (Exception e) {
                 errors++;
+                DebugLog.failure(getApplicationContext(), DebugLog.Event.UPLOAD_FAILED, e);
                 run.failed(folder.chat(), failure.uri(), failure.path(), false, MainActivity.error(e));
+                if (TransferLimits.isRateLimited(e) || Telegram.waitSeconds(getApplicationContext()) > 0) throw e;
             }
         }
         if (errors > 0) throw new IOException(errors + " files still failed");
@@ -381,14 +423,14 @@ public final class SyncWorker extends Worker {
         String marker = BackupStore.tag(entry.uri().getAuthority() + "/" + entry.id(),
             entry.size(), entry.modified());
         BackupStore.Receipt receipt = store.receipt(chat, marker);
-        if (receipt != null && receipt.sent()) return Outcome.SKIPPED;
+        if (receipt != null && receipt.sent()) return Outcome.CONFIRMED;
 
         if (receipt != null) {
             TdApi.Message existing = AlbumFiles.findMarker(telegram, chat, owner, marker, null);
             if (existing != null) {
                 store.remember(chat, marker, existing.id, true);
                 eraseStaging(chat, marker, entry.name());
-                return Outcome.SKIPPED;
+                return Outcome.CONFIRMED;
             }
         }
 
@@ -408,7 +450,7 @@ public final class SyncWorker extends Worker {
             if (same != 0) {
                 store.remember(chat, marker, same, true);
                 eraseStaging(chat, marker, entry.name());
-                return Outcome.SKIPPED;
+                return Outcome.CONFIRMED;
             }
             if (decision != 1) {
                 String existing = index.otherAlbum(chat, digest, source.length());
@@ -427,8 +469,14 @@ public final class SyncWorker extends Worker {
         store.remember(chat, marker, previous, false);
         validateGroup(telegram, chat);
         String type = Documents.mediaType(entry.mime(), entry.name());
-        String caption = MediaCaption.encode(marker, digest, type, relativePath, MediaCaption.captureDate(source, type));
+        long captured = MediaCaption.captureDate(source, type);
+        if (captured <= 0 && original != null && "Photo".equals(type) && original.getName().startsWith("TeleKeep-")
+                && original.getParentFile().equals(new File(getApplicationContext().getFilesDir(), "pending-media").getCanonicalFile())) {
+            captured = original.lastModified();
+        }
+        String caption = MediaCaption.encode(marker, digest, type, relativePath, captured);
         long totalBytes = source.length();
+        DebugLog.event(getApplicationContext(), DebugLog.Event.UPLOAD_STARTED);
         TdApi.Message sent = telegram.sendDocument(chat, marker, caption,
             new TdApi.InputFileLocal(source.getAbsolutePath()), thumbnail, previous,
             pending -> store.remember(chat, marker, pending, false),

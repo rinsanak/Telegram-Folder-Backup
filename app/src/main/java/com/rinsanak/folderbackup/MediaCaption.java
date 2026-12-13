@@ -2,23 +2,34 @@ package com.rinsanak.folderbackup;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.time.DateTimeException;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.time.format.ResolverStyle;
 import java.util.Base64;
 import java.util.Locale;
 
 final class MediaCaption {
     private static final String PREFIX = "tk1:";
     private static final DateTimeFormatter EXIF_DATE = DateTimeFormatter.ofPattern(
-        "uuuu:MM:dd HH:mm:ss", Locale.ROOT);
+        "uuuu:MM:dd HH:mm:ss", Locale.ROOT).withResolverStyle(ResolverStyle.STRICT);
+    private static final DateTimeFormatter[] VIDEO_DATES = {
+        DateTimeFormatter.ISO_OFFSET_DATE_TIME,
+        DateTimeFormatter.ofPattern("uuuuMMdd'T'HHmmss.SSSX", Locale.ROOT).withResolverStyle(ResolverStyle.STRICT),
+        DateTimeFormatter.ofPattern("uuuuMMdd'T'HHmmssX", Locale.ROOT).withResolverStyle(ResolverStyle.STRICT)
+    };
 
     static String encode(String marker, String digest, String type, String path, long capturedAt) {
         if (path == null) path = "";
         String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(path.getBytes(StandardCharsets.UTF_8));
         if (encoded.length() > 640) encoded = "";
-        return marker + "\n" + digest + "\n" + type + "\n" + PREFIX + capturedAt + ":" + encoded;
+        String caption = marker + "\n" + digest + "\n" + type + "\n" + PREFIX + capturedAt + ":" + encoded;
+        if (capturedAt <= 0) return caption;
+        return caption + "\nCaptured " + Instant.ofEpochMilli(capturedAt).atZone(ZoneId.systemDefault()).toLocalDate();
     }
 
     static String copy(String caption, String marker) {
@@ -56,20 +67,26 @@ final class MediaCaption {
                 var exif = new android.media.ExifInterface(file.getAbsolutePath());
                 String raw = exif.getAttribute(android.media.ExifInterface.TAG_DATETIME_ORIGINAL);
                 if (raw == null) return 0;
-                LocalDateTime date = LocalDateTime.parse(raw, EXIF_DATE);
+                LocalDateTime date = LocalDateTime.parse(raw.trim(), EXIF_DATE);
                 String offset = exif.getAttribute("OffsetTimeOriginal");
-                return (offset == null ? date.atZone(ZoneId.systemDefault()).toInstant()
-                    : date.toInstant(java.time.ZoneOffset.of(offset))).toEpochMilli();
+                if (offset != null) {
+                    try {
+                        return Math.max(0, date.toInstant(ZoneOffset.of(offset.trim())).toEpochMilli());
+                    } catch (DateTimeException ignored) {
+                        // Some cameras write an invalid or blank offset alongside a valid date.
+                    }
+                }
+                return Math.max(0, date.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
             }
+            if (!"Video".equals(type)) return 0;
             var metadata = new android.media.MediaMetadataRetriever();
             try {
                 metadata.setDataSource(file.getAbsolutePath());
                 String raw = metadata.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DATE);
                 if (raw == null) return 0;
-                for (String pattern : new String[]{"uuuuMMdd'T'HHmmss.SSSX", "uuuuMMdd'T'HHmmssX"}) {
+                for (DateTimeFormatter format : VIDEO_DATES) {
                     try {
-                        return OffsetDateTime.parse(raw, DateTimeFormatter.ofPattern(pattern, Locale.ROOT))
-                            .toInstant().toEpochMilli();
+                        return Math.max(0, OffsetDateTime.parse(raw.trim(), format).toInstant().toEpochMilli());
                     } catch (java.time.format.DateTimeParseException ignored) {
                         // Containers can include milliseconds or whole seconds.
                     }
