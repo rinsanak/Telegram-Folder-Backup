@@ -1,0 +1,403 @@
+package com.rinsanak.folderbackup;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowInsets;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import org.drinkless.tdlib.TdApi;
+
+public final class MainActivity extends Activity {
+    static final int BG = 0xfff4f7fc;
+    static final int INK = 0xff142339;
+    static final int MUTED = 0xff51637b;
+    static final int BLUE = 0xff145fdb;
+    static final int TINT = 0xffe8f0ff;
+    private static final int PICK_FOLDER = 101;
+    final ExecutorService io = Executors.newFixedThreadPool(4);
+    private Telegram telegram;
+    private LinearLayout body;
+    private ScrollView scroll;
+    private long owner;
+    private int tab;
+    private int page;
+    private boolean adding;
+    private String authState = "";
+    private Archive archive;
+    private androidx.lifecycle.LiveData<List<androidx.work.WorkInfo>> syncProgress;
+
+    @Override public void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        telegram = Telegram.get(this);
+        telegram.stateListener = () -> runOnUiThread(this::stateChanged);
+        archive = new Archive(this, telegram);
+        render();
+        stateChanged();
+        syncProgress = androidx.work.WorkManager.getInstance(this).getWorkInfosForUniqueWorkLiveData("folder-backup-sync");
+        syncProgress.observeForever(workObserver);
+    }
+
+    private final androidx.lifecycle.Observer<List<androidx.work.WorkInfo>> workObserver = jobs -> {
+        if (tab == 0 && telegram != null && telegram.ready()) render();
+    };
+
+    @Override protected void onDestroy() {
+        syncProgress.removeObserver(workObserver);
+        archive.close();
+        telegram.stateListener = () -> {};
+        io.shutdownNow();
+        super.onDestroy();
+    }
+
+    private void stateChanged() {
+        if (isFinishing() || isDestroyed()) return;
+        if (!telegram.error.isEmpty()) toast(telegram.error);
+        if (telegram.ready()) {
+            if (owner == 0) background(() -> {
+                owner = telegram.request(new TdApi.GetMe(), 45).id;
+                runOnUiThread(this::render);
+            });
+            else if (!authState.equals("ready")) render();
+            authState = "ready";
+        } else {
+            owner = 0;
+            String next = telegram.state == null ? "" : telegram.state.getClass().getSimpleName();
+            if (!authState.equals(next) || (telegram.state instanceof TdApi.AuthorizationStateWaitTdlibParameters
+                    && !telegram.error.isEmpty())) render();
+            authState = next;
+        }
+    }
+
+    private void render() {
+        if (isFinishing() || isDestroyed()) return;
+        int token = ++page;
+        LinearLayout root = column();
+        root.setBackgroundColor(BG);
+        setContentView(root);
+        if (Build.VERSION.SDK_INT >= 30) {
+            root.setOnApplyWindowInsetsListener((view, insets) -> {
+                var bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                if (Build.VERSION.SDK_INT >= 35) view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                return insets;
+            });
+            root.requestApplyInsets();
+        }
+
+        LinearLayout masthead = column();
+        masthead.setPadding(dp(22), dp(18), dp(22), dp(10));
+        masthead.addView(text("Folder Backup", 27, INK, true));
+        root.addView(masthead);
+
+        scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        body = column();
+        body.setPadding(dp(18), dp(8), dp(18), dp(22));
+        scroll.addView(body);
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        LinearLayout navigation = new LinearLayout(this);
+        navigation.setBackgroundColor(Color.WHITE);
+        navigation.setPadding(dp(8), dp(7), dp(8), dp(7));
+        String[] labels = {"Backup", "Gallery", "Settings"};
+        for (int i = 0; i < labels.length; i++) {
+            final int index = i;
+            Button item = button(labels[i], tab == i ? TINT : Color.WHITE, tab == i ? BLUE : MUTED, () -> {
+                tab = index;
+                archive.closeAlbum();
+                render();
+            });
+            navigation.addView(item, new LinearLayout.LayoutParams(0, dp(48), 1));
+        }
+        root.addView(navigation);
+        if (tab == 2) settings();
+        else if (!telegram.ready()) signIn();
+        else if (owner == 0) body.addView(text("Loading your Telegram account…", 16, MUTED, false));
+        else if (tab == 0) backup();
+        else archive.show(body, token, owner);
+    }
+
+    private void backup() {
+        LinearLayout intro = card();
+        intro.addView(text("Back up your folders", 23, INK, true));
+        intro.addView(text("Each folder gets its own private Telegram group. Subfolders are included.", 15, MUTED, false));
+        intro.addView(button("Add folder", BLUE, Color.WHITE, this::chooseFolder));
+        intro.addView(button("Upload all now", TINT, BLUE, () -> {
+            requestNotifications();
+            SyncWorker.enqueue(this);
+            toast("Backup queued for all selected folders");
+        }));
+        body.addView(intro);
+        List<BackupStore.Folder> folders;
+        try (BackupStore store = new BackupStore(this)) { folders = store.folders(owner); }
+        if (folders.isEmpty()) {
+            body.addView(text("Select a folder to start your first backup.", 15, MUTED, false));
+        }
+        for (BackupStore.Folder folder : folders) {
+            LinearLayout row = card();
+            row.addView(text(folder.name(), 19, INK, true));
+            row.addView(text(folder.status(), 14, MUTED, false));
+            row.addView(button("View backup", TINT, BLUE, () -> {
+                tab = 1;
+                archive.openAlbum(folder.chat(), folder.name());
+                render();
+            }));
+            body.addView(row);
+        }
+    }
+
+    private void settings() {
+        LinearLayout card = card();
+        card.addView(text("Backup settings", 22, INK, true));
+        Switch automatic = new Switch(this);
+        automatic.setText("Automatic upload");
+        automatic.setMinHeight(dp(54));
+        automatic.setChecked(!telegram.settings().getBoolean("paused", false));
+        automatic.setOnCheckedChangeListener((view, enabled) -> {
+            telegram.settings().edit().putBoolean("paused", !enabled).apply();
+            if (enabled) {
+                SyncWorker.schedule(this, true);
+                if (telegram.ready()) SyncWorker.enqueue(this);
+            } else SyncWorker.stop(this);
+        });
+        card.addView(automatic);
+        card.addView(text("Android schedules background scans about every 15 minutes when conditions allow.", 14, MUTED, false));
+        if (telegram.ready()) card.addView(button("Sign out of Telegram", TINT, BLUE, () ->
+            new AlertDialog.Builder(this).setTitle("Sign out of Telegram?")
+                .setMessage("Scheduled uploads stop. Your existing Telegram groups and files stay in your account.")
+                .setNegativeButton("Cancel", null).setPositiveButton("Sign out", (dialog, which) -> {
+                    SyncWorker.stop(this);
+                    telegram.logOut();
+                }).show()));
+        body.addView(card);
+        LinearLayout update = card();
+        update.addView(text("App updates", 22, INK, true));
+        update.addView(text("Version " + BuildConfig.VERSION_NAME, 14, MUTED, false));
+        update.addView(button("Update now", BLUE, Color.WHITE, () -> Updates.check(this)));
+        body.addView(update);
+    }
+
+    private void signIn() {
+        LinearLayout card = card();
+        card.addView(text("Connect Telegram", 23, INK, true));
+        body.addView(card);
+        TdApi.AuthorizationState state = telegram.state;
+        if (state instanceof TdApi.AuthorizationStateWaitTdlibParameters) {
+            if (telegram.settings().getInt("id", 0) == 0 || !telegram.error.isEmpty()) {
+                card.addView(text("Create Telegram API credentials for this app, then enter them here.", 15, MUTED, false));
+                card.addView(button("Open my.telegram.org", TINT, BLUE, () ->
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://my.telegram.org/apps")))));
+                EditText id = input("API ID", InputType.TYPE_CLASS_NUMBER);
+                EditText hash = input("API hash", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                card.addView(id);
+                card.addView(hash);
+                card.addView(button("Continue", BLUE, Color.WHITE, () -> {
+                    try {
+                        int api = Integer.parseInt(id.getText().toString().trim());
+                        String value = hash.getText().toString().trim();
+                        if (api <= 0 || !value.matches("[0-9a-fA-F]{32}")) throw new NumberFormatException();
+                        telegram.setCredentials(api, value);
+                    } catch (NumberFormatException e) {
+                        toast("Enter a valid API ID and API hash.");
+                    }
+                }));
+            } else card.addView(text("Opening your Telegram session…", 15, MUTED, false));
+        } else if (state instanceof TdApi.AuthorizationStateWaitPhoneNumber) {
+            prompt(card, "Phone number with country code", InputType.TYPE_CLASS_PHONE,
+                value -> new TdApi.SetAuthenticationPhoneNumber(value, null));
+        } else if (state instanceof TdApi.AuthorizationStateWaitCode) {
+            prompt(card, "Telegram verification code", InputType.TYPE_CLASS_NUMBER, TdApi.CheckAuthenticationCode::new);
+        } else if (state instanceof TdApi.AuthorizationStateWaitPassword) {
+            prompt(card, "Telegram two-step password", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                TdApi.CheckAuthenticationPassword::new);
+        } else if (state instanceof TdApi.AuthorizationStateWaitEmailAddress) {
+            prompt(card, "Email address", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+                TdApi.SetAuthenticationEmailAddress::new);
+        } else if (state instanceof TdApi.AuthorizationStateWaitEmailCode) {
+            prompt(card, "Email verification code", InputType.TYPE_CLASS_NUMBER,
+                value -> new TdApi.CheckAuthenticationEmailCode(new TdApi.EmailAddressAuthenticationCode(value)));
+        } else if (state instanceof TdApi.AuthorizationStateClosed) {
+            card.addView(text("You are signed out of Telegram.", 15, MUTED, false));
+            card.addView(button("Reconnect", TINT, BLUE, telegram::restart));
+        } else if (state instanceof TdApi.AuthorizationStateWaitRegistration) {
+            card.addView(text("Set up this Telegram account in the official app first.", 15, MUTED, false));
+        } else {
+            card.addView(text("Waiting for Telegram…", 15, MUTED, false));
+        }
+    }
+
+    private void prompt(LinearLayout target, String label, int type,
+                        java.util.function.Function<String, TdApi.Function<?>> command) {
+        EditText field = input(label, type);
+        target.addView(field);
+        target.addView(button("Continue", BLUE, Color.WHITE, () -> {
+            String value = field.getText().toString();
+            if (value.trim().isEmpty()) toast("Enter " + label.toLowerCase(java.util.Locale.ROOT));
+            else telegram.authorize(command.apply(value));
+        }));
+    }
+
+    private EditText input(String label, int type) {
+        EditText input = new EditText(this);
+        input.setHint(label);
+        input.setInputType(type);
+        input.setSingleLine();
+        return input;
+    }
+
+    private void chooseFolder() {
+        if (adding) return;
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try { startActivityForResult(picker, PICK_FOLDER); }
+        catch (Exception e) { toast("This device has no Android folder picker."); }
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != PICK_FOLDER || result != RESULT_OK || data == null || data.getData() == null
+            || adding || !telegram.ready() || owner == 0) return;
+        Uri tree = data.getData();
+        try {
+            getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            String name = Documents.rootName(getContentResolver(), tree);
+            long account = owner;
+            new AlertDialog.Builder(this).setTitle("Back up " + name + "?")
+                .setMessage("Files in this folder and its subfolders will upload to a private Telegram group under your account.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Add folder", (dialog, which) -> addFolder(tree, name, account)).show();
+        } catch (Exception e) {
+            toast("Android could not grant access to this folder.");
+        }
+    }
+
+    private void addFolder(Uri tree, String name, long account) {
+        if (adding) return;
+        adding = true;
+        io.execute(() -> {
+            try (BackupStore store = new BackupStore(this)) {
+                for (BackupStore.Folder folder : store.folders(account)) {
+                    if (folder.uri().equals(tree.toString())) {
+                        toast("This folder is already configured.");
+                        return;
+                    }
+                }
+                if (telegram.request(new TdApi.GetMe(), 30).id != account) return;
+                String title = BackupStore.GROUP_PREFIX + name;
+                if (title.codePointCount(0, title.length()) > 110) {
+                    title = title.substring(0, title.offsetByCodePoints(0, 110));
+                }
+                TdApi.Chat group = telegram.request(new TdApi.CreateNewSupergroupChat(title, false, false,
+                    SyncWorker.DESCRIPTION, null, 0, false), 60);
+                store.add(new BackupStore.Folder(tree.toString(), name, group.id, account, "Waiting to upload"));
+                runOnUiThread(() -> {
+                    if (!telegram.settings().getBoolean("paused", false)) {
+                        requestNotifications();
+                        SyncWorker.schedule(this, true);
+                        SyncWorker.enqueue(this);
+                    }
+                    render();
+                });
+            } catch (Exception e) {
+                toast(error(e));
+            } finally {
+                runOnUiThread(() -> adding = false);
+            }
+        });
+    }
+
+    private void requestNotifications() {
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 102);
+        }
+    }
+
+    boolean visible(int token) { return !isFinishing() && !isDestroyed() && token == page; }
+    void redraw() { render(); }
+    void toast(String message) { runOnUiThread(() -> Toast.makeText(this, message, Toast.LENGTH_LONG).show()); }
+    int dp(int size) { return Math.round(size * getResources().getDisplayMetrics().density); }
+
+    LinearLayout column() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        return layout;
+    }
+
+    LinearLayout card() {
+        LinearLayout card = column();
+        card.setPadding(dp(16), dp(12), dp(16), dp(12));
+        card.setBackground(shape(Color.WHITE, 20));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.bottomMargin = dp(12);
+        card.setLayoutParams(params);
+        return card;
+    }
+
+    GradientDrawable shape(int color, int radius) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(color);
+        shape.setCornerRadius(dp(radius));
+        return shape;
+    }
+
+    TextView text(String value, int size, int color, boolean bold) {
+        TextView view = new TextView(this);
+        view.setText(value);
+        view.setTextSize(size);
+        view.setTextColor(color);
+        view.setPadding(0, dp(5), 0, dp(6));
+        if (bold) view.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        return view;
+    }
+
+    Button button(String label, int background, int foreground, Runnable run) {
+        Button button = new Button(this);
+        button.setText(label);
+        button.setTextColor(foreground);
+        button.setAllCaps(false);
+        button.setGravity(Gravity.CENTER);
+        button.setBackground(shape(background, 12));
+        button.setBackgroundTintList(ColorStateList.valueOf(background));
+        button.setMinHeight(dp(48));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = dp(8);
+        button.setLayoutParams(params);
+        button.setOnClickListener(view -> run.run());
+        return button;
+    }
+
+    interface Operation { void run() throws Exception; }
+    void background(Operation task) {
+        io.execute(() -> {
+            try { task.run(); }
+            catch (Exception e) { toast(error(e)); }
+        });
+    }
+
+    static String error(Exception e) {
+        Throwable cause = e.getCause() == null ? e : e.getCause();
+        return cause.getMessage() == null ? "The request timed out or was interrupted." : cause.getMessage();
+    }
+}
