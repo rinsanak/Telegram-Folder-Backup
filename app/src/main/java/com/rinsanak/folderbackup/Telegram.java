@@ -30,7 +30,11 @@ final class Telegram {
 
     private Telegram(Context context) {
         this.context = context;
-        Client.execute(new TdApi.SetLogVerbosityLevel(0));
+        try {
+            Client.execute(new TdApi.SetLogVerbosityLevel(0));
+        } catch (Client.ExecutionException ignored) {
+            // TDLib can still open the session with the default log settings.
+        }
         restart();
     }
 
