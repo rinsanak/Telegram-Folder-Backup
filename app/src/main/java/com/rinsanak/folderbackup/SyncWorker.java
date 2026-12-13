@@ -58,6 +58,16 @@ public final class SyncWorker extends Worker {
         enqueueImmediateRetry(context, RETRY_FAILURES_WORK, RETRY_ONLY);
     }
 
+    static void enqueueFolderRetry(Context context, long chat) {
+        DebugLog.event(context, DebugLog.Event.FOLDER_RETRY_QUEUED);
+        var request = new OneTimeWorkRequest.Builder(SyncWorker.class)
+            .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .setInputData(new Data.Builder().putBoolean(RETRY_ONLY, true).putLong("retry_chat", chat).build())
+            .addTag(Dashboard.RETRY_TAG).build();
+        WorkManager.getInstance(context).enqueueUniqueWork(RETRY_FAILURES_WORK + "/" + chat,
+            ExistingWorkPolicy.KEEP, request);
+    }
+
     static void retryPending(Context context) {
         enqueueImmediateRetry(context, RETRY_PICKS_WORK, PICKS_ONLY);
     }
@@ -138,7 +148,10 @@ public final class SyncWorker extends Worker {
             DebugLog.event(context, DebugLog.Event.BACKUP_DEFERRED);
             return Result.retry();
         }
-        if (!BACKUP_LOCK.tryLock()) return automatic ? Result.success() : Result.retry();
+        if (!BACKUP_LOCK.tryLock()) {
+            DebugLog.event(context, DebugLog.Event.BACKUP_BUSY);
+            return automatic ? Result.success() : Result.retry();
+        }
         try {
             DebugLog.event(context, DebugLog.Event.BACKUP_STARTED, getRunAttemptCount());
             return runBackup(context);
@@ -161,6 +174,9 @@ public final class SyncWorker extends Worker {
             boolean picksOnly = getInputData().getBoolean(PICKS_ONLY, false);
             boolean automatic = getInputData().getBoolean(AUTOMATIC, false);
             var failedItems = retryOnly ? Dashboard.failures(context, owner) : java.util.Collections.<Dashboard.Failure>emptyList();
+            long retryChat = getInputData().getLong("retry_chat", 0);
+            if (retryChat != 0) failedItems = failedItems.stream().filter(item -> item.chat() == retryChat)
+                .collect(java.util.stream.Collectors.toList());
             if (retryOnly && failedItems.isEmpty()) return Result.success();
             String kind = retryOnly ? "Retry failed" : picksOnly ? "Manual upload" : automatic ? "Automatic" : "Upload all";
             try (BackupStore store = new BackupStore(context);
@@ -401,13 +417,6 @@ public final class SyncWorker extends Worker {
             run.discovered(folder.chat());
             run.active(folder.chat(), failure.path());
             try {
-                Uri uri = Uri.parse(failure.uri());
-                if (!DocumentsContract.isTreeUri(uri) ||
-                    !DocumentsContract.getTreeDocumentId(uri).equals(DocumentsContract.getTreeDocumentId(Uri.parse(folder.uri()))) ||
-                    !java.util.Objects.equals(uri.getAuthority(), Uri.parse(folder.uri()).getAuthority())) {
-                    record(run, folder.chat(), failure.uri(), Outcome.SKIPPED);
-                    continue;
-                }
                 Documents.Entry entry = entries.get(failure.path());
                 if (entry == null) {
                     throw new IOException("File is missing from the linked folder. Check that it still exists.");

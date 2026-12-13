@@ -116,9 +116,13 @@ public final class MainActivity extends Activity {
     }
 
     private final androidx.lifecycle.Observer<List<androidx.work.WorkInfo>> workObserver = jobs -> {
+        var previous = latestWork;
         latestWork = jobs;
-        if ((tab == 0 && !showingDashboard || tab == 1 && archive.canRefresh())
-                && telegram != null && telegram.ready()) render();
+        if (telegram == null || !telegram.ready() || jobs == null) return;
+        boolean finished = jobs.stream().anyMatch(job -> job.getState().isFinished()
+            && (previous == null || previous.stream().noneMatch(old ->
+                old.getId().equals(job.getId()) && old.getState() == job.getState())));
+        if (finished && (tab == 0 && !showingDashboard || tab == 1 && archive.canRefresh())) render();
     };
 
     @Override protected void onDestroy() {
@@ -231,22 +235,31 @@ public final class MainActivity extends Activity {
     }
 
     private void backup() {
-        LinearLayout intro = card();
-        intro.addView(text("Back up your folders", 23, INK, true));
-        intro.addView(button("Back up now", BLUE, Color.WHITE, () -> {
-            requestNotifications();
-            SyncWorker.enqueue(this);
-            toast("Backup queued for all selected folders");
-        }));
-        intro.addView(button("Add phone folder", TINT, BLUE, this::chooseFolder));
-        intro.addView(button("Backup activity", TINT, BLUE, this::openDashboard));
-        intro.addView(button("Folder options", TINT, BLUE, () ->
-            new AlertDialog.Builder(this).setItems(new String[]{"Create empty folder", "Reconnect existing backup"},
+        LinearLayout heading = new LinearLayout(this);
+        heading.setGravity(Gravity.CENTER_VERTICAL);
+        heading.addView(text("Folders", 24, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
+        heading.addView(iconButton(R.drawable.ic_archive_more, "More folder options", () ->
+            new AlertDialog.Builder(this).setItems(
+                new String[]{"Backup activity", "Create empty folder", "Reconnect existing backup"},
                 (dialog, choice) -> {
-                    if (choice == 0) folderName("Create Telegram folder", "", name -> addFolder(null, name, owner));
+                    if (choice == 0) openDashboard();
+                    else if (choice == 1) folderName("Create Telegram folder", "", name -> addFolder(null, name, owner));
                     else chooseReconnectAlbum();
                 }).show()));
-        body.addView(intro);
+        body.addView(heading);
+        LinearLayout actions = new LinearLayout(this);
+        Button backup = button("Back up now", BLUE, Color.WHITE, () -> {
+            requestNotifications();
+            SyncWorker.enqueue(this);
+            openDashboard();
+        });
+        Button add = button("Add folder", TINT, BLUE, this::chooseFolder);
+        var primary = new LinearLayout.LayoutParams(0, -2, 1);
+        primary.rightMargin = dp(8);
+        actions.addView(backup, primary);
+        actions.addView(add, new LinearLayout.LayoutParams(0, -2, 1));
+        actions.setPadding(0, dp(8), 0, dp(14));
+        body.addView(actions);
         long delay = Telegram.waitSeconds(this);
         if (delay > 0) body.addView(text(new Telegram.RateWaitException(delay).getMessage(), 14, MUTED, false));
         List<BackupStore.Folder> folders;
@@ -256,26 +269,36 @@ public final class MainActivity extends Activity {
             counts = store.localCounts(owner);
             copyDecisions(store.copyChoices(owner), folders);
         }
-        var failures = new java.util.HashMap<Long, java.util.ArrayList<Dashboard.Failure>>();
+        var failures = new java.util.HashMap<Long, Integer>();
         for (Dashboard.Failure item : Dashboard.failures(this, owner)) {
-            failures.computeIfAbsent(item.chat(), ignored -> new java.util.ArrayList<>()).add(item);
+            failures.merge(item.chat(), 1, Integer::sum);
         }
         if (folders.isEmpty()) {
             body.addView(text("Select a folder to start your first backup.", 15, MUTED, false));
         }
         for (BackupStore.Folder folder : folders) {
             LinearLayout row = card();
-            row.addView(text(folder.name(), 19, INK, true));
+            LinearLayout line = new LinearLayout(this);
+            line.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout description = column();
+            line.addView(description, new LinearLayout.LayoutParams(0, -2, 1));
+            description.addView(text(folder.name(), 17, INK, true));
             Dashboard.LocalCounts totals = counts.get(folder.chat());
-            if (totals != null) row.addView(text(totals.summary(), 15, INK, false));
-            var failed = failures.get(folder.chat());
-            if (failed != null && !failed.isEmpty()) {
-                row.addView(text(failed.size() + (failed.size() == 1 ? " item needs attention"
-                    : " items need attention"), 14, 0xffa42839, false));
-                row.addView(button("View failed files", TINT, BLUE, this::openDashboard));
-            } else {
-                row.addView(text(folder.status(), 14, MUTED, false));
+            if (totals != null) description.addView(text(totals.summary(), 13, MUTED, false));
+            int failed = failures.getOrDefault(folder.chat(), 0);
+            description.addView(text(failed > 0 ? failed + " failed" : folder.status(),
+                13, failed > 0 ? 0xffa42839 : MUTED, false));
+            if (failed > 0) {
+                Button retry = button("Retry", TINT, BLUE, () -> {
+                    requestNotifications();
+                    SyncWorker.enqueueFolderRetry(this, folder.chat());
+                    openDashboard();
+                });
+                line.addView(retry, new LinearLayout.LayoutParams(-2, -2));
             }
+            line.addView(iconButton(R.drawable.ic_archive_more, "Options for " + folder.name(),
+                () -> showFolderOptions(folder, failed)));
+            row.addView(line);
             row.setContentDescription("Open " + folder.name());
             row.setOnClickListener(view -> {
                 tab = 1;
@@ -288,6 +311,21 @@ public final class MainActivity extends Activity {
             });
             body.addView(row);
         }
+    }
+
+    private void showFolderOptions(BackupStore.Folder folder, int failed) {
+        var dialog = new AlertDialog.Builder(this).setTitle(folder.name());
+        var labels = new ArrayList<String>();
+        var actions = new ArrayList<Runnable>();
+        labels.add("Rename");
+        actions.add(() -> renameAlbum(folder.owner(), folder.chat(), folder.name()));
+        if (failed > 0) {
+            labels.add("View failed files");
+            actions.add(this::openDashboard);
+        }
+        labels.add("Choose phone folder");
+        actions.add(() -> pickFolderForAlbum(folder.chat(), folder.owner(), folder.name()));
+        dialog.setItems(labels.toArray(new String[0]), (ignored, choice) -> actions.get(choice).run()).show();
     }
 
     private void openDashboard() {
@@ -352,15 +390,21 @@ public final class MainActivity extends Activity {
                 }
                 new AlertDialog.Builder(this).setTitle("Select existing Telegram album")
                     .setItems(albums.values().toArray(new String[0]), (dialog, index) -> {
-                        linkChat = ids.get(index);
-                        linkOwner = account;
-                        linkAlbum = albums.get(linkChat);
-                        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-                        startActivityForResult(picker, LINK_FOLDER);
+                        long chat = ids.get(index);
+                        pickFolderForAlbum(chat, account, albums.get(chat));
                     }).setNegativeButton("Cancel", null).show();
             });
         });
+    }
+
+    private void pickFolderForAlbum(long chat, long account, String album) {
+        linkChat = chat;
+        linkOwner = account;
+        linkAlbum = album;
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try { startActivityForResult(picker, LINK_FOLDER); }
+        catch (Exception e) { toast("This device has no Android folder picker."); }
     }
 
     private void receiveLink(int result, Intent data) {
@@ -383,8 +427,13 @@ public final class MainActivity extends Activity {
                     store.link(account, chat, album, tree.toString());
                 }
                 if (!telegram.settings().getBoolean("paused", false)) SyncWorker.schedule(this, true);
-                toast("Phone folder linked to “" + album + "”");
-                runOnUiThread(this::render);
+                if (Dashboard.failures(this, account).stream().anyMatch(failure -> failure.chat() == chat)) {
+                    SyncWorker.enqueueFolderRetry(this, chat);
+                } else {
+                    SyncWorker.enqueue(this);
+                }
+                toast("Folder linked. Backup queued.");
+                runOnUiThread(this::openDashboard);
             })).show();
     }
 

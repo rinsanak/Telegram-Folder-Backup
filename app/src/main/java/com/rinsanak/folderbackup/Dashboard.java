@@ -359,11 +359,30 @@ final class Dashboard {
             SyncWorker.enqueueRetry(activity);
         });
         card.addView(retry);
-        for (Failure failure : snapshot.failures()) {
+        appendFailures(activity, card, snapshot, 0);
+    }
+
+    private static void appendFailures(MainActivity activity, LinearLayout card, Snapshot snapshot, int start) {
+        int end = Math.min(start + 10, snapshot.failures().size());
+        for (Failure failure : snapshot.failures().subList(start, end)) {
             BackupStore.Folder folder = snapshot.configured().get(failure.chat());
-            card.addView(activity.text(failure.path() + (folder == null ? "" : " · " + folder.name()),
+            String path = failure.path();
+            String name = path.substring(path.lastIndexOf('/') + 1);
+            card.addView(activity.text(name + (folder == null ? "" : " · " + folder.name()),
                 14, MainActivity.INK, true));
-            card.addView(activity.text(failure.reason(), 14, MainActivity.MUTED, false));
+            String reason = failure.reason();
+            if (reason.startsWith("Failed to determine if ")) {
+                reason = "Android could not verify access. Retry, or choose the phone folder again.";
+            }
+            card.addView(activity.text(reason, 14, MainActivity.MUTED, false));
+        }
+        if (end < snapshot.failures().size()) {
+            var more = activity.button("Show more failed files", MainActivity.TINT, MainActivity.BLUE, () -> {});
+            more.setOnClickListener(view -> {
+                card.removeView(view);
+                appendFailures(activity, card, snapshot, end);
+            });
+            card.addView(more);
         }
     }
 
