@@ -96,6 +96,8 @@ public final class MainActivity extends Activity {
         LinearLayout root = column();
         root.setBackgroundColor(BG);
         setContentView(root);
+        androidx.core.view.WindowCompat.getInsetsController(getWindow(), root)
+            .setAppearanceLightNavigationBars(true);
         if (Build.VERSION.SDK_INT >= 30) {
             root.setOnApplyWindowInsetsListener((view, insets) -> {
                 var bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
