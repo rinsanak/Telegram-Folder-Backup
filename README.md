@@ -19,6 +19,19 @@ Android lets you pick accessible folders such as DCIM, Pictures, Movies and Docu
 
 **v1.1.0** adds the TeleKeep name and icon, photos-and-videos-only uploads, empty albums, manual additions, album renaming, multi-select moves, a Duplicates tab, and the Home update icon. Existing Telegram groups, phone-folder links, and upload receipts carry over from v1.0.x.
 
+## Planned for the next update
+
+- [ ] **Restore to phone.** Restore a single item, a selection, or an entire album to an Android folder the user chooses. Record relative source paths for new backups and recreate the subfolder tree during restore. Restore older uploads to their album folder when the original path is unavailable. Preserve original bytes and handle filename collisions without overwriting unrelated files.
+- [ ] **Backup Dashboard.** Show per-folder backed-up, queued, skipped, and failed counts, the active file and transfer progress when available, last result, and waiting reasons such as charging or Wi-Fi. Mark uploads as backed up after Telegram acknowledges delivery. Offer **Retry failed only**.
+- [ ] **Gallery Search and Filters.** Search across all albums by filename, source path when known, or album. Filter by photo or video, date range, and size. Show the capture date where available and label the upload date when used as a fallback.
+- [ ] **Skip duplicates before upload.** Reuse exact content hashes to skip confirmed copies in the same destination album, including when the filename differs. If another album has the same file, show the existing location while allowing an intentional copy in the chosen album.
+- [ ] **Share to TeleKeep.** Accept one or more photos and videos from the Android share sheet. Let the user select the destination album and confirm the upload.
+- [ ] **Video Quick Play.** Play and seek in supported Telegram-backed videos with partial downloads. Provide a full-download fallback for incompatible files. Test buffering, seeking, and network interruptions on Android.
+- [ ] **Similar Photo Stacks.** Group visually similar photos on request using thumbnails, show them separately from exact duplicates, and let the user review and choose which to keep. Avoid automatic removal.
+- [ ] **Free up phone space.** Preview verified local media and the estimated reclaimable space. Offer this flow after Restore has been tested on Android. Confirm the Telegram copy is still accessible, verify the matching local file, and use Android's confirmation and Trash flow where supported. Keep items outside cleanup when the copy or a recoverable deletion path cannot be verified.
+
+Preserve existing albums and upload receipts across updates. Keep automatic backup charging-only on unmetered Wi-Fi, and keep video playback and photo similarity processing demand-driven.
+
 ## Build and release
 
 Use JDK 17, Android SDK platform 35, and Android build tools 35.0.0. Run:
