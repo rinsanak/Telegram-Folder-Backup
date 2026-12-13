@@ -13,6 +13,14 @@ An Android app that copies files from selected device folders into separate priv
 
 Android lets you pick accessible folders such as DCIM, Pictures, Movies and Documents. Its file picker restricts the storage root, Download root and other apps' private directories on newer Android versions. Originals are uploaded as documents to retain their bytes and filenames where possible. Telegram applies its normal file and request limits. The app checks that each backup group is private, has only the signed-in account as a member, and has auto-delete disabled. The selected files are stored in Telegram cloud chats. GitHub stores the app source and APK releases.
 
+## Planned for the next update
+
+- [ ] Add a **+** button inside each Gallery folder. Let the user select files manually and upload them to that folder’s linked Telegram group.
+- [ ] Detect duplicate files among uploads using identical file contents, including copies with different filenames.
+- [ ] Show duplicate uploads in a separate **Duplicates** tab. Identify the folder for each copy and let the user delete selected Telegram copies while keeping the originals on the phone.
+
+Implement these items and publish the APK when the owner requests the next update.
+
 ## Build and release
 
 Use JDK 17, Android SDK platform 35, and Android build tools 35.0.0. Run:
