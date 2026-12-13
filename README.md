@@ -19,6 +19,9 @@ Android lets you pick accessible folders such as DCIM, Pictures, Movies and Docu
 - [ ] Detect duplicate files among uploads using identical file contents, including copies with different filenames.
 - [ ] Show duplicate uploads in a separate **Duplicates** tab. Identify the folder for each copy and let the user delete selected Telegram copies while keeping the originals on the phone.
 
+- [ ] Rename the app to a short, distinctive name. **TeleKeep** is a working suggestion.
+- [ ] Design a new Android launcher icon to match the new name.
+
 Implement these items and publish the APK when the owner requests the next update.
 
 ## Build and release
