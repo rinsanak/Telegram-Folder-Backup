@@ -38,6 +38,14 @@ public final class MainActivity extends Activity {
     static final int TINT = 0xffe8f0ff;
     private static final int PICK_FOLDER = 101;
     private static final int PICK_MEDIA = 103;
+    private static final int LINK_FOLDER = 104;
+    private long linkChat;
+    private long linkOwner;
+    private String linkAlbum;
+    final MediaIntake mediaIntake = new MediaIntake(this);
+    Recovery recovery;
+    private boolean showingDashboard;
+    private List<androidx.work.WorkInfo> latestWork;
     private long mediaChat;
     private long mediaOwner;
     private String mediaAlbum;
@@ -59,10 +67,16 @@ public final class MainActivity extends Activity {
             mediaChat = saved.getLong("mediaChat");
             mediaOwner = saved.getLong("mediaOwner");
             mediaAlbum = saved.getString("mediaAlbum");
+            linkChat = saved.getLong("linkChat");
+            linkOwner = saved.getLong("linkOwner");
+            linkAlbum = saved.getString("linkAlbum");
         }
         telegram = Telegram.get(this);
         telegram.stateListener = () -> runOnUiThread(this::stateChanged);
+        recovery = new Recovery(this, telegram, saved);
+        mediaIntake.restore(saved);
         archive = new Archive(this, telegram);
+        if (saved == null) mediaIntake.receiveShare(getIntent());
         render();
         stateChanged();
         syncProgress = androidx.work.WorkManager.getInstance(this).getWorkInfosByTagLiveData(SyncWorker.class.getName());
@@ -74,15 +88,35 @@ public final class MainActivity extends Activity {
         out.putLong("mediaChat", mediaChat);
         out.putLong("mediaOwner", mediaOwner);
         out.putString("mediaAlbum", mediaAlbum);
+        out.putLong("linkChat", linkChat);
+        out.putLong("linkOwner", linkOwner);
+        out.putString("linkAlbum", linkAlbum);
+        recovery.save(out);
+        mediaIntake.save(out);
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        mediaIntake.receiveShare(intent);
+        mediaIntake.tryShare();
+    }
+
+    @Override protected void onPause() {
+        if (archive != null) archive.pauseVideo();
+        super.onPause();
     }
 
     private final androidx.lifecycle.Observer<List<androidx.work.WorkInfo>> workObserver = jobs -> {
-        if ((tab == 0 || tab == 1 && archive.canRefresh()) && telegram != null && telegram.ready()) render();
+        latestWork = jobs;
+        if ((tab == 0 && !showingDashboard || tab == 1 && archive.canRefresh())
+                && telegram != null && telegram.ready()) render();
     };
 
     @Override protected void onDestroy() {
         syncProgress.removeObserver(workObserver);
         archive.close();
+        recovery.close();
         telegram.stateListener = () -> {};
         io.shutdownNow();
         super.onDestroy();
@@ -99,7 +133,10 @@ public final class MainActivity extends Activity {
                         SyncWorker.schedule(this, !telegram.settings().getBoolean("paused", false));
                     }
                 }
-                runOnUiThread(this::render);
+                runOnUiThread(() -> {
+                    render();
+                    mediaIntake.tryShare();
+                });
             });
             else if (!authState.equals("ready")) render();
             authState = "ready";
@@ -151,6 +188,7 @@ public final class MainActivity extends Activity {
             final int index = i;
             Button item = button(labels[i], tab == i ? TINT : Color.WHITE, tab == i ? BLUE : MUTED, () -> {
                 tab = index;
+                showingDashboard = false;
                 archive.closeAlbum();
                 render();
             });
@@ -163,7 +201,13 @@ public final class MainActivity extends Activity {
         if (tab == 3) settings();
         else if (!telegram.ready()) signIn();
         else if (owner == 0) body.addView(text("Loading your Telegram account…", 16, MUTED, false));
-        else if (tab == 0) backup();
+        else if (tab == 0 && showingDashboard) {
+            body.addView(button("‹ Home", TINT, BLUE, () -> {
+                showingDashboard = false;
+                render();
+            }));
+            Dashboard.show(this, body, token, owner, () -> latestWork);
+        } else if (tab == 0) backup();
         else if (tab == 1) archive.show(body, token, owner);
         else archive.showDuplicates(body, token, owner);
     }
@@ -180,9 +224,17 @@ public final class MainActivity extends Activity {
             SyncWorker.enqueue(this);
             toast("Backup queued for all selected folders");
         }));
+        intro.addView(button("Backup dashboard", TINT, BLUE, () -> {
+            showingDashboard = true;
+            render();
+        }));
+        intro.addView(button("Reconnect existing backup", TINT, BLUE, this::chooseReconnectAlbum));
         body.addView(intro);
         List<BackupStore.Folder> folders;
-        try (BackupStore store = new BackupStore(this)) { folders = store.folders(owner); }
+        try (BackupStore store = new BackupStore(this)) {
+            folders = store.folders(owner);
+            copyDecisions(store.copyChoices(owner), folders);
+        }
         if (folders.isEmpty()) {
             body.addView(text("Select a folder to start your first backup.", 15, MUTED, false));
         }
@@ -201,6 +253,106 @@ public final class MainActivity extends Activity {
                 return true;
             });
             body.addView(row);
+        }
+    }
+
+    private void copyDecisions(List<BackupStore.CopyChoice> choices, List<BackupStore.Folder> folders) {
+        if (choices.isEmpty()) return;
+        var section = card();
+        section.addView(text("Copies awaiting your choice", 19, INK, true));
+        for (BackupStore.CopyChoice choice : choices) {
+            String target = folders.stream().filter(f -> f.chat() == choice.chat())
+                .map(BackupStore.Folder::name).findFirst().orElse("selected album");
+            String file = Uri.parse(choice.uri()).getLastPathSegment();
+            section.addView(button(file == null ? target : file, TINT, BLUE, () -> {
+                new AlertDialog.Builder(this).setTitle("Matching file in " + choice.existing())
+                    .setMessage("Upload another copy to “" + target + "”?")
+                    .setNeutralButton("Later", null)
+                    .setNegativeButton("Keep existing only", (d, w) -> chooseCopy(choice, false))
+                    .setPositiveButton("Upload here", (d, w) -> chooseCopy(choice, true)).show();
+            }));
+        }
+        body.addView(section);
+    }
+
+    private void chooseCopy(BackupStore.CopyChoice choice, boolean upload) {
+        try (BackupStore store = new BackupStore(this)) { store.decide(owner, choice, upload); }
+        SyncWorker.enqueueDecisions(this);
+        render();
+    }
+
+    private void chooseReconnectAlbum() {
+        long account = owner;
+        background(() -> {
+            var albums = archive.albums(account);
+            var ids = new ArrayList<>(albums.keySet());
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                if (ids.isEmpty()) {
+                    toast("No existing TeleKeep albums found on this Telegram account.");
+                    return;
+                }
+                new AlertDialog.Builder(this).setTitle("Select existing Telegram album")
+                    .setItems(albums.values().toArray(new String[0]), (dialog, index) -> {
+                        linkChat = ids.get(index);
+                        linkOwner = account;
+                        linkAlbum = albums.get(linkChat);
+                        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                        startActivityForResult(picker, LINK_FOLDER);
+                    }).setNegativeButton("Cancel", null).show();
+            });
+        });
+    }
+
+    private void receiveLink(int result, Intent data) {
+        if (result != RESULT_OK || data == null || data.getData() == null || linkChat == 0) return;
+        Uri tree = data.getData();
+        long chat = linkChat;
+        long account = linkOwner;
+        String album = linkAlbum == null ? "Telegram album" : linkAlbum;
+        new AlertDialog.Builder(this).setTitle("Link phone folder to “" + album + "”?")
+            .setMessage("Backups from this phone folder will continue in the existing Telegram album.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Link folder", (dialog, which) -> background(() -> {
+                if (telegram.request(new TdApi.GetMe(), 30).id != account) return;
+                SyncWorker.validateGroup(telegram, chat);
+                getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                try (BackupStore store = new BackupStore(this)) {
+                    if (store.folders(account).stream().anyMatch(f -> f.chat() != chat && f.uri().equals(tree.toString()))) {
+                        throw new java.io.IOException("This phone folder is linked to another album.");
+                    }
+                    store.link(account, chat, album, tree.toString());
+                }
+                if (!telegram.settings().getBoolean("paused", false)) SyncWorker.schedule(this, true);
+                toast("Phone folder linked to “" + album + "”");
+                runOnUiThread(this::render);
+            })).show();
+    }
+
+    long currentMediaOwner() { return owner; }
+
+    List<MediaIntake.Album> mediaAlbums(long account) throws Exception {
+        var albums = new ArrayList<MediaIntake.Album>();
+        for (var item : archive.albums(account).entrySet()) {
+            albums.add(new MediaIntake.Album(item.getKey(), item.getValue()));
+        }
+        return albums;
+    }
+
+    void queuePrivateMedia(long account, long chat, String album, List<String> uris) {
+        android.content.Context app = getApplicationContext();
+        synchronized (BackupStore.PICK_LOCK) {
+            try (BackupStore store = new BackupStore(app)) {
+                store.ensureAlbum(account, chat, album);
+                store.queue(account, chat, uris);
+            }
+        }
+        SyncWorker.enqueuePicks(app);
+        if (!isDestroyed() && !isFinishing()) {
+            requestNotifications();
+            render();
+            toast("Queued for “" + album + "”");
         }
     }
 
@@ -315,6 +467,11 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (mediaIntake.receiveCapture(request, result) || recovery.receive(request, result, data)) return;
+        if (request == LINK_FOLDER) {
+            receiveLink(result, data);
+            return;
+        }
         if (request == PICK_MEDIA) {
             receiveMedia(result, data);
             return;

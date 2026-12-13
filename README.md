@@ -9,7 +9,7 @@ An Android app that copies files from selected device folders into separate priv
 3. On **Home**, use **Add phone folder** to link a device folder. Automatic backup and **Upload all now** recursively scan it and every accessible subfolder. Only photos and videos are uploaded. Each linked folder sends its media to a private Telegram group.
 4. Use **Create empty folder** on Home to make a Telegram album without linking a phone folder. Open any album in **Gallery** and tap **+** to pick individual photos and videos to upload. Long-press a folder to rename it.
 5. Long-press a Gallery photo or video to start selecting. Tap more items to select them, then use **Move selected** to choose a destination. A move places a Telegram copy in the destination and waits for confirmation before removing the source message. Phone files stay in their original locations.
-6. In **Duplicates**, select **Scan for duplicates**. It groups uploads with identical file contents, even if their names differ. Each group includes a copy to keep and actions to permanently remove the other Telegram copies. Some files from v1.0.x must be downloaded once to verify their contents.
+6. In **Duplicates**, select **Scan for duplicates**. It groups uploads with identical file contents, even if their names differ. Keep one copy and move extra Telegram copies to **Cloud Trash & Undo**. Some files from v1.0.x must be downloaded once to verify their contents.
 7. **Automatic upload** schedules scans approximately every six hours when the phone is charging on unmetered Wi-Fi and has enough free storage. Android may delay these scans. **Upload all now** and Gallery **+** work over the active connection.
 8. Tap the download icon on **Home** to fetch the latest compatible signed APK from GitHub. Confirm installation in Android. Version information is in **Settings**.
 
@@ -19,21 +19,21 @@ Android lets you pick accessible folders such as DCIM, Pictures, Movies and Docu
 
 **v1.1.0** adds the TeleKeep name and icon, photos-and-videos-only uploads, empty albums, manual additions, album renaming, multi-select moves, a Duplicates tab, and the Home update icon. Existing Telegram groups, phone-folder links, and upload receipts carry over from v1.0.x.
 
-## Planned for the next update
+## TeleKeep v1.2.0
 
-- [ ] **Restore to phone.** Restore a single item, a selection, or an entire album to an Android folder the user chooses. Record relative source paths for new backups and recreate the subfolder tree during restore. Restore older uploads to their album folder when the original path is unavailable. Preserve original bytes and handle filename collisions without overwriting unrelated files.
-- [ ] **Backup Dashboard.** Show per-folder backed-up, queued, skipped, and failed counts, the active file and transfer progress when available, last result, and waiting reasons such as charging or Wi-Fi. Mark uploads as backed up after Telegram acknowledges delivery. Offer **Retry failed only**.
-- [ ] **Gallery Search and Filters.** Search across all albums by filename, source path when known, or album. Filter by photo or video, date range, and size. Show the capture date where available and label the upload date when used as a fallback.
-- [ ] **Skip duplicates before upload.** Reuse exact content hashes to skip confirmed copies in the same destination album, including when the filename differs. If another album has the same file, show the existing location while allowing an intentional copy in the chosen album.
-- [ ] **Share to TeleKeep.** Accept one or more photos and videos from the Android share sheet. Let the user select the destination album and confirm the upload.
-- [ ] **Video Quick Play.** Play and seek in supported Telegram-backed videos with partial downloads. Provide a full-download fallback for incompatible files. Test buffering, seeking, and network interruptions on Android.
-- [ ] **Similar Photo Stacks.** Group visually similar photos on request using thumbnails, show them separately from exact duplicates, and let the user review and choose which to keep. Avoid automatic removal.
-- [ ] **Free up phone space.** Preview verified local media and the estimated reclaimable space. Offer this flow after Restore has been tested on Android. Confirm the Telegram copy is still accessible, verify the matching local file, and use Android's confirmation and Trash flow where supported. Keep items outside cleanup when the copy or a recoverable deletion path cannot be verified.
-- [ ] **Reconnect existing backup.** After switching phones or reinstalling, sign in with the same Telegram account and select an existing TeleKeep album. Explicitly link it to an Android folder selected on the new device and resume backups into the same Telegram group. Preserve the album and uploaded media, avoid creating a replacement group, and reconcile against existing exact-content matches before sending new files.
-- [ ] **Cloud Trash + Undo.** When removing a backed-up item, including from Duplicates, confirm its copy in a private Telegram Trash group before removing the source message. Offer Undo for a move or deletion and restoration from Trash to the original album. Preserve the album and file identity needed for recovery, and leave original phone files in place.
-- [ ] **Camera and Phone icons inside each album.** Tapping **+** opens an icon-only choice. **Phone** opens the existing photo/video picker and queues the selection for the open album. **Camera** opens the camera directly and queues the confirmed photo for that album without an extra upload step. Store captured photos only in durable app-private temporary storage while pending, without adding them to the phone Gallery or shared storage. Show the photo as pending in its album while offline. Persist the queue across app restarts and resume the upload automatically when an internet connection returns. Delete the temporary file only after Telegram confirms successful delivery to the selected album.
+- **Restore to phone.** Restore a single item, a selection, or an entire album to an Android folder the user chooses. Record relative source paths for new backups and recreate the subfolder tree during restore. Restore older uploads to their album folder when the original path is unavailable. Preserve original bytes and handle filename collisions without overwriting unrelated files.
+- **Backup Dashboard.** Show per-folder backed-up, queued, skipped, and failed counts, the active file and transfer progress when available, last result, and waiting reasons such as charging or Wi-Fi. Mark uploads as backed up after Telegram acknowledges delivery. Offer **Retry failed only**.
+- **Gallery Search and Filters.** Search across all albums by filename, source path when known, or album. Filter by photo or video, date range, and size. Show the capture date where available and label the upload date when used as a fallback.
+- **Skip duplicates before upload.** Reuse exact content hashes to skip confirmed copies in the same destination album, including when the filename differs. If another album has the same file, show the existing location while allowing an intentional copy in the chosen album.
+- **Share to TeleKeep.** Accept one or more photos and videos from the Android share sheet. Let the user select the destination album and confirm the upload.
+- **Video Quick Play.** Play and seek in supported Telegram-backed videos with partial downloads. Provide a full-download fallback for incompatible files. Test buffering, seeking, and network interruptions on Android.
+- **Similar Photo Stacks.** Group visually similar photos on request using thumbnails, show them separately from exact duplicates, and let the user review and choose which to keep. Avoid automatic removal.
+- **Free up phone space.** Preview verified local media and the estimated reclaimable space. Unlock it for an album after a successful verified restore to the phone. Confirm the Telegram copy is still accessible, verify the matching local file, and use Android's confirmation and Trash flow where supported. Keep items outside cleanup when the copy or a recoverable deletion path cannot be verified.
+- **Reconnect existing backup.** After switching phones or reinstalling, sign in with the same Telegram account and select an existing TeleKeep album. Explicitly link it to an Android folder selected on the new device and resume backups into the same Telegram group. Preserve the album and uploaded media, avoid creating a replacement group, and reconcile against existing exact-content matches before sending new files.
+- **Cloud Trash + Undo.** When removing a backed-up item, including from Duplicates, confirm its copy in a private Telegram Trash group before removing the source message. Offer Undo for a move or deletion and restoration from Trash to the original album. Preserve the album and file identity needed for recovery, and leave original phone files in place.
+- **Camera and Phone icons inside each album.** Tapping **+** opens an icon-only choice. **Phone** opens the existing photo/video picker and queues the selection for the open album. **Camera** opens the camera directly and queues the confirmed photo for that album without an extra upload step. Store captured photos only in durable app-private temporary storage while pending, without adding them to the phone Gallery or shared storage. Show the photo as pending in its album while offline. Persist the queue across app restarts and resume the upload automatically when an internet connection returns. Delete the temporary file only after Telegram confirms successful delivery to the selected album.
 
-Preserve existing albums and upload receipts across updates. Keep automatic backup charging-only on unmetered Wi-Fi, and keep video playback and photo similarity processing demand-driven.
+Existing albums and upload receipts carry over. Automatic backup uses charging-only unmetered Wi-Fi, while manual uploads and camera captures wait for a connection. Video playback and photo similarity processing run when requested.
 
 ## Build and release
 
@@ -62,6 +62,11 @@ For handoff, give the new maintainer access to this repository and let them run 
 | Home, Gallery, Duplicates and Settings navigation | `MainActivity.java` |
 | Remote albums, pagination and previews | `Archive.java` |
 | Telegram moves and exact duplicate checks | `AlbumFiles.java` |
+| Upload progress, failures and search | `Dashboard.java`, `GallerySearch.java` |
+| Cloud Trash and persisted move Undo | `CloudTrash.java` |
+| Restore and verified phone cleanup | `Recovery.java` |
+| Queueing camera, picker and share media | `MediaIntake.java` |
+| Video playback and perceptual photo stacks | `QuickVideo.java`, `PhotoStacks.java` |
 | GitHub updater and APK verification | `Updates.java` |
 | Android build, signing and publish pipeline | `.github/workflows/android.yml` |
 

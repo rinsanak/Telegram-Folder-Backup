@@ -22,21 +22,27 @@ final class AlbumFiles {
         }
     }
 
+    record TrashEntry(Media media, String originalAlbum, CloudTrash.Origin origin) {}
+    record Move(CloudTrash.Origin origin, long target) {}
+
+    private static final Object CHANGE_LOCK = new Object();
     private final Context context;
     private final Telegram telegram;
+    private final CloudTrash cloudTrash;
 
     AlbumFiles(Context context, Telegram telegram) {
         this.context = context;
         this.telegram = telegram;
+        cloudTrash = new CloudTrash(telegram);
     }
 
     static Media media(TdApi.Message message, String album) {
         String marker = BackupStore.markerOf(message);
         if (marker == null || message.sendingState != null
                 || !(message.content instanceof TdApi.MessageDocument entry)) return null;
-        String[] caption = entry.caption.text.split("\\n", 3);
+        String[] caption = entry.caption.text.split("\\n", 4);
         String digest = caption.length > 1 && caption[1].matches("[0-9a-f]{64}") ? caption[1] : null;
-        String type = caption.length == 3 && ("Photo".equals(caption[2]) || "Video".equals(caption[2]))
+        String type = caption.length >= 3 && ("Photo".equals(caption[2]) || "Video".equals(caption[2]))
             ? caption[2] : Documents.mediaType(entry.document.mimeType, entry.document.fileName);
         return new Media(message.chatId, message.id, album, marker, digest, type, entry.document);
     }
@@ -97,56 +103,289 @@ final class AlbumFiles {
         return digest;
     }
 
-    void move(Media source, long target, long owner) throws Exception {
-        SyncWorker.validateGroup(telegram, source.chat());
-        SyncWorker.validateGroup(telegram, target);
-        Media live = media(telegram.request(new TdApi.GetMessage(source.chat(), source.id()), 30), source.album());
-        if (live == null) throw new IOException("The original Telegram message is unavailable.");
-        String marker = BackupStore.tag("move:" + source.chat(), source.id(), 0);
-        String caption = marker + (live.digest() == null ? "" : "\n" + live.digest() + "\n" + live.type());
-        try (BackupStore store = new BackupStore(context)) {
-            BackupStore.Receipt receipt = store.receipt(target, marker);
-            TdApi.Message confirmed = receipt == null ? null : findCopy(target, owner, marker, receipt);
-            if (confirmed == null) {
-                long pending = receipt != null && !receipt.sent() ? receipt.id() : 0;
-                store.remember(target, marker, pending, false);
-                confirmed = telegram.sendDocument(target, marker, caption,
-                    new TdApi.InputFileId(live.document().document.id), null, pending,
-                    id -> store.remember(target, marker, id, false));
+    Move move(Media source, long target, long owner) throws Exception {
+        synchronized (CHANGE_LOCK) {
+            requireOwner(owner);
+            if (source.chat() == target) throw new IOException("Choose a different destination album.");
+            SyncWorker.validateGroup(telegram, source.chat());
+            SyncWorker.validateGroup(telegram, target);
+            try (CloudTrash.Moves moves = new CloudTrash.Moves(context); BackupStore store = new BackupStore(context)) {
+                Move move = moves.find(owner, source.chat(), source.id());
+                if (move != null && move.target() != target) {
+                    throw new IOException("Finish or undo the earlier move before choosing another album.");
+                }
+                TdApi.Message live = get(source.chat(), source.id());
+                String marker = moveMarker(source.chat(), source.id());
+                if (live == null) {
+                    if (move != null && findCopy(store, target, owner, marker, moveCaption(move, marker)) != null) {
+                        return move;
+                    }
+                    throw new IOException("The original Telegram message is unavailable.");
+                }
+                CloudTrash.Origin original = origin(live, source, owner);
+                if (move == null) {
+                    move = new Move(original, target);
+                    moves.add(owner, move);
+                } else if (!move.origin().equals(original)) {
+                    throw new IOException("The original Telegram caption changed. Reopen the album and try again.");
+                }
+                copy(store, target, owner, marker, moveCaption(move, marker), live);
+                store.remember(source.chat(), source.marker(), source.id(), true);
+                delete(source.chat(), source.id());
+                return move;
             }
-            if (!marker.equals(BackupStore.markerOf(confirmed)) || confirmed.sendingState != null) {
-                throw new IOException("Telegram did not confirm the destination copy.");
-            }
-            store.remember(target, marker, confirmed.id, true);
-            store.remember(source.chat(), source.marker(), source.id(), true);
-            telegram.request(new TdApi.DeleteMessages(source.chat(), new long[]{source.id()}, true), 45);
         }
     }
 
-    private TdApi.Message findCopy(long target, long owner, String marker, BackupStore.Receipt receipt) throws Exception {
-        if (receipt.sent()) {
-            try {
-                TdApi.Message found = telegram.request(new TdApi.GetMessage(target, receipt.id()), 30);
-                if (marker.equals(BackupStore.markerOf(found)) && found.sendingState == null) return found;
-            } catch (ExecutionException e) {
-                if (!(e.getCause() instanceof Telegram.ApiException api) || api.code != 404) throw e;
+    List<Move> recentMoves(long owner) {
+        try (CloudTrash.Moves moves = new CloudTrash.Moves(context)) {
+            return moves.recent(owner);
+        }
+    }
+
+    void undoMove(Move move, long owner) throws Exception {
+        synchronized (CHANGE_LOCK) {
+            requireOwner(owner);
+            CloudTrash.Origin original = move.origin();
+            try (CloudTrash.Moves moves = new CloudTrash.Moves(context); BackupStore store = new BackupStore(context)) {
+                if (!move.equals(moves.find(owner, original.chat(), original.id()))) return;
+                SyncWorker.validateGroup(telegram, original.chat());
+                SyncWorker.validateGroup(telegram, move.target());
+                String marker = moveMarker(original.chat(), original.id());
+                String caption = moveCaption(move, marker);
+                TdApi.Message destination = findCopy(store, move.target(), owner, marker, caption);
+                BackupStore.Receipt receipt = store.receipt(move.target(), marker);
+                if (destination == null && receipt != null && !receipt.sent()) {
+                    TdApi.Message live = get(original.chat(), original.id());
+                    if (!matches(live, owner, original.caption().split("\n", 2)[0], original.caption())) {
+                        throw new IOException("The original Telegram message is unavailable while the move is pending.");
+                    }
+                    destination = copy(store, move.target(), owner, marker, caption, live);
+                }
+                ensureOriginal(store, original, owner, destination);
+                if (destination != null) delete(move.target(), destination.id);
+                moves.remove(owner, original);
             }
         }
-        TdApi.FoundChatMessages found = telegram.request(new TdApi.SearchChatMessages(target,
-            null, marker, new TdApi.MessageSenderUser(owner), 0, 0, 20, null), 45);
-        for (TdApi.Message message : found.messages) {
-            if (message.sendingState == null && marker.equals(BackupStore.markerOf(message))) return message;
+    }
+
+    TrashEntry trash(Media source, long owner) throws Exception {
+        synchronized (CHANGE_LOCK) {
+            requireOwner(owner);
+            return trashLocked(source, owner);
         }
-        return null;
+    }
+
+    List<TrashEntry> trashEntries(long owner) throws Exception {
+        synchronized (CHANGE_LOCK) {
+            requireOwner(owner);
+            List<TrashEntry> entries = new ArrayList<>();
+            long chat = cloudTrash.group(owner, false);
+            if (chat == 0) return entries;
+            Map<Long, String> albums = new HashMap<>();
+            long from = 0;
+            while (true) {
+                TdApi.FoundChatMessages result = page(chat, owner, from);
+                for (TdApi.Message message : result.messages) {
+                    CloudTrash.Origin original = CloudTrash.origin(message);
+                    Media item = media(message, "Cloud Trash");
+                    if (item == null || original == null || !ownedBy(message, owner)) continue;
+                    String album = albums.get(original.chat());
+                    if (album == null) {
+                        album = originalAlbum(original.chat());
+                        albums.put(original.chat(), album);
+                    }
+                    entries.add(new TrashEntry(item, album, original));
+                }
+                if (result.nextFromMessageId == 0 || result.nextFromMessageId == from) return entries;
+                from = result.nextFromMessageId;
+            }
+        }
+    }
+
+    void restore(TrashEntry entry, long owner) throws Exception {
+        synchronized (CHANGE_LOCK) {
+            requireOwner(owner);
+            long chat = cloudTrash.group(owner, false);
+            if (chat == 0 || chat != entry.media().chat()) throw new IOException("The Cloud Trash group is unavailable.");
+            CloudTrash.Origin original = entry.origin();
+            SyncWorker.validateGroup(telegram, original.chat());
+            TdApi.Message discarded = get(chat, entry.media().id());
+            if (discarded != null && (!original.equals(CloudTrash.origin(discarded))
+                    || discarded.sendingState != null || !ownedBy(discarded, owner))) {
+                throw new IOException("The Cloud Trash message changed. Reload Cloud Trash and try again.");
+            }
+            try (BackupStore store = new BackupStore(context)) {
+                ensureOriginal(store, original, owner, discarded);
+                if (discarded != null) delete(chat, discarded.id);
+            }
+        }
     }
 
     void deleteCopy(Media copy, Media keep) throws Exception {
-        SyncWorker.validateGroup(telegram, copy.chat());
-        TdApi.Message remaining = telegram.request(new TdApi.GetMessage(keep.chat(), keep.id()), 30);
-        if (media(remaining, keep.album()) == null) throw new IOException("The copy to keep is unavailable. Scan again.");
+        deleteCopy(copy, keep, telegram.request(new TdApi.GetMe(), 30).id);
+    }
+
+    TrashEntry deleteCopy(Media copy, Media keep, long owner) throws Exception {
+        synchronized (CHANGE_LOCK) {
+            requireOwner(owner);
+            if (copy.chat() == keep.chat() && copy.id() == keep.id()) {
+                throw new IOException("Choose a different copy to keep.");
+            }
+            TdApi.Message remaining = get(keep.chat(), keep.id());
+            if (remaining == null || media(remaining, keep.album()) == null || !ownedBy(remaining, owner)
+                    || !keep.marker().equals(BackupStore.markerOf(remaining))) {
+                throw new IOException("The copy to keep is unavailable. Scan again.");
+            }
+            return trashLocked(copy, owner);
+        }
+    }
+
+    private TrashEntry trashLocked(Media source, long owner) throws Exception {
+        SyncWorker.validateGroup(telegram, source.chat());
+        TdApi.Message live = get(source.chat(), source.id());
+        CloudTrash.Origin original = live == null ? null : origin(live, source, owner);
+        long chat = cloudTrash.group(owner, live != null);
+        if (chat == 0) throw new IOException("The original Telegram message is unavailable.");
+        String marker = CloudTrash.marker(source.chat(), source.id());
         try (BackupStore store = new BackupStore(context)) {
-            store.remember(copy.chat(), copy.marker(), copy.id(), true);
-            telegram.request(new TdApi.DeleteMessages(copy.chat(), new long[]{copy.id()}, true), 45);
+            TdApi.Message confirmed;
+            if (original == null) {
+                confirmed = findCopy(store, chat, owner, marker, null);
+                original = confirmed == null ? null : CloudTrash.origin(confirmed);
+                if (original == null || !source.marker().equals(original.caption().split("\n", 2)[0])) {
+                    throw new IOException("The original Telegram message is unavailable.");
+                }
+            } else {
+                String caption = CloudTrash.caption(original, marker);
+                confirmed = copy(store, chat, owner, marker, caption, live);
+                store.remember(source.chat(), source.marker(), source.id(), true);
+                delete(source.chat(), source.id());
+            }
+            return new TrashEntry(media(confirmed, "Cloud Trash"), source.album(), original);
+        }
+    }
+
+    private void ensureOriginal(BackupStore store, CloudTrash.Origin original, long owner, TdApi.Message copy)
+            throws Exception {
+        String marker = original.caption().split("\n", 2)[0];
+        TdApi.Message restored = get(original.chat(), original.id());
+        if (!matches(restored, owner, marker, original.caption())) {
+            restored = copy == null ? findCopy(store, original.chat(), owner, marker, original.caption())
+                : copy(store, original.chat(), owner, marker, original.caption(), copy);
+            if (restored == null) throw new IOException("The recovery copy is unavailable in Telegram.");
+        }
+        if (copy != null) verifyFile(restored, ((TdApi.MessageDocument) copy.content).document.document);
+        store.remember(original.chat(), marker, restored.id, true);
+    }
+
+    private TdApi.Message copy(BackupStore store, long target, long owner, String marker, String caption,
+                               TdApi.Message source) throws Exception {
+        TdApi.Message confirmed = findCopy(store, target, owner, marker, caption);
+        if (confirmed == null) {
+            BackupStore.Receipt receipt = store.receipt(target, marker);
+            long pending = receipt != null && !receipt.sent() ? receipt.id() : 0;
+            store.remember(target, marker, pending, false);
+            TdApi.MessageDocument document = (TdApi.MessageDocument) source.content;
+            confirmed = telegram.sendDocument(target, marker, caption,
+                new TdApi.InputFileId(document.document.document.id), null, pending,
+                id -> store.remember(target, marker, id, false));
+        }
+        if (!matches(confirmed, owner, marker, caption)) {
+            throw new IOException("Telegram did not confirm the destination copy.");
+        }
+        verifyFile(confirmed, ((TdApi.MessageDocument) source.content).document.document);
+        store.remember(target, marker, confirmed.id, true);
+        return confirmed;
+    }
+
+    private static void verifyFile(TdApi.Message message, TdApi.File expected) throws IOException {
+        TdApi.File actual = ((TdApi.MessageDocument) message.content).document.document;
+        String expectedId = expected.remote == null ? "" : expected.remote.uniqueId;
+        String actualId = actual.remote == null ? "" : actual.remote.uniqueId;
+        if ((expectedId != null && !expectedId.isEmpty() && actualId != null && !actualId.isEmpty()
+                && !expectedId.equals(actualId)) || (expected.size > 0 && actual.size > 0 && expected.size != actual.size)) {
+            throw new IOException("The confirmed Telegram message contains a different file.");
+        }
+    }
+
+    private TdApi.Message findCopy(BackupStore store, long target, long owner, String marker, String caption)
+            throws Exception {
+        BackupStore.Receipt receipt = store.receipt(target, marker);
+        if (receipt != null && receipt.id() != 0) {
+            TdApi.Message found = get(target, receipt.id());
+            if (matches(found, owner, marker, caption)) return found;
+        }
+        long from = 0;
+        while (true) {
+            TdApi.FoundChatMessages result = telegram.request(new TdApi.SearchChatMessages(target,
+                null, marker, new TdApi.MessageSenderUser(owner), from, 0, 20,
+                new TdApi.SearchMessagesFilterDocument()), 45);
+            for (TdApi.Message message : result.messages) {
+                if (!matches(message, owner, marker, caption)) continue;
+                TdApi.Message current = get(target, message.id);
+                if (matches(current, owner, marker, caption)) return current;
+            }
+            if (result.nextFromMessageId == 0 || result.nextFromMessageId == from) return null;
+            from = result.nextFromMessageId;
+        }
+    }
+
+    private static boolean matches(TdApi.Message message, long owner, String marker, String caption) {
+        return message != null && message.sendingState == null && ownedBy(message, owner)
+            && marker.equals(BackupStore.markerOf(message)) && (caption == null
+                || caption.equals(((TdApi.MessageDocument) message.content).caption.text));
+    }
+
+    private static boolean ownedBy(TdApi.Message message, long owner) {
+        return message.senderId instanceof TdApi.MessageSenderUser sender && sender.userId == owner;
+    }
+
+    private TdApi.Message get(long chat, long id) throws Exception {
+        try {
+            return telegram.request(new TdApi.GetMessage(chat, id), 30);
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof Telegram.ApiException api && (api.code == 404 || (api.code == 400
+                    && ("Message not found".equalsIgnoreCase(api.getMessage())
+                        || "MESSAGE_ID_INVALID".equals(api.getMessage()))))) return null;
+            throw e;
+        }
+    }
+
+    private void delete(long chat, long id) throws Exception {
+        telegram.request(new TdApi.DeleteMessages(chat, new long[]{id}, true), 45);
+    }
+
+    private void requireOwner(long owner) throws Exception {
+        if (telegram.request(new TdApi.GetMe(), 30).id != owner) {
+            throw new IOException("The active Telegram account changed. Reopen Library and try again.");
+        }
+    }
+
+    private static CloudTrash.Origin origin(TdApi.Message live, Media source, long owner) throws IOException {
+        if (!matches(live, owner, source.marker(), null)) {
+            throw new IOException("The original Telegram message changed. Reload the album and try again.");
+        }
+        return new CloudTrash.Origin(source.chat(), source.id(), ((TdApi.MessageDocument) live.content).caption.text);
+    }
+
+    private static String moveMarker(long chat, long id) throws Exception {
+        return BackupStore.tag("move:" + chat, id, 0);
+    }
+
+    private static String moveCaption(Move move, String marker) {
+        return MediaCaption.copy(move.origin().caption(), marker);
+    }
+
+    private String originalAlbum(long chat) throws Exception {
+        try {
+            String title = telegram.request(new TdApi.GetChat(chat), 30).title;
+            return title.startsWith(BackupStore.GROUP_PREFIX) ? title.substring(BackupStore.GROUP_PREFIX.length()) : title;
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof Telegram.ApiException api && (api.code == 400 || api.code == 404)) {
+                return "Original album";
+            }
+            throw e;
         }
     }
 }

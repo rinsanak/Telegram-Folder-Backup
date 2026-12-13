@@ -99,12 +99,29 @@ final class Telegram {
                 error = "Telegram session closed. Reopen the app.";
             }
             stateListener.run();
+        } else if (update instanceof TdApi.UpdateFile fileUpdate) {
+            UploadProgress active = progress.get(fileUpdate.file.id);
+            long now = android.os.SystemClock.elapsedRealtime();
+            if (active != null && now - active.last >= 750) {
+                active.last = now;
+                try { active.consumer.accept(fileUpdate.file.remote.uploadedSize); }
+                catch (RuntimeException ignored) { /* Progress is advisory. */ }
+            }
         } else if (update instanceof TdApi.UpdateMessageSendSucceeded success) {
             complete(success.message, null);
         } else if (update instanceof TdApi.UpdateMessageSendFailed failure) {
             complete(failure.message, new ApiException(failure.error));
         }
     }
+
+    private static final class UploadProgress {
+        final java.util.function.LongConsumer consumer;
+        volatile long last;
+        UploadProgress(java.util.function.LongConsumer consumer) { this.consumer = consumer; }
+    }
+
+    private final java.util.concurrent.ConcurrentHashMap<Integer, UploadProgress> progress =
+        new java.util.concurrent.ConcurrentHashMap<>();
 
     private volatile boolean loggingOut;
 
@@ -137,9 +154,18 @@ final class Telegram {
     TdApi.Message sendDocument(long chat, String marker, String caption, TdApi.InputFile source,
                                TdApi.InputThumbnail thumbnail, long previous,
                                java.util.function.LongConsumer recordPending) throws Exception {
+        return sendDocument(chat, marker, caption, source, thumbnail, previous, recordPending, null);
+    }
+
+    TdApi.Message sendDocument(long chat, String marker, String caption, TdApi.InputFile source,
+                               TdApi.InputThumbnail thumbnail, long previous,
+                               java.util.function.LongConsumer recordPending,
+                               java.util.function.LongConsumer onProgress) throws Exception {
         CompletableFuture<TdApi.Message> future = new CompletableFuture<>();
         String key = chat + "/" + marker;
         if (uploads.putIfAbsent(key, future) != null) throw new IllegalStateException("Already uploading");
+        int observedFile = 0;
+        UploadProgress observation = onProgress == null ? null : new UploadProgress(onProgress);
         try {
             TdApi.Message pending = null;
             if (previous != 0) {
@@ -172,8 +198,13 @@ final class Telegram {
             }
             recordPending.accept(pending.id);
             if (pending.sendingState == null) return pending;
+            if (observation != null && pending.content instanceof TdApi.MessageDocument data) {
+                observedFile = data.document.document.id;
+                progress.put(observedFile, observation);
+            }
             return future.get(40, TimeUnit.MINUTES);
         } finally {
+            if (observedFile != 0) progress.remove(observedFile, observation);
             uploads.remove(key, future);
         }
     }

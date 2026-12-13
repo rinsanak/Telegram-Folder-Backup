@@ -19,9 +19,10 @@ final class BackupStore extends SQLiteOpenHelper {
         boolean linked() { return uri.startsWith("content://"); }
     }
     record Pick(long chat, String uri) {}
+    record CopyChoice(long chat, String marker, String uri, String existing, int decision) {}
     record Receipt(long id, boolean sent) {}
 
-    BackupStore(Context context) { super(context, "backup.db", null, 2); }
+    BackupStore(Context context) { super(context, "backup.db", null, 3); }
 
     @Override public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE folder(uri TEXT NOT NULL, name TEXT NOT NULL, chat INTEGER NOT NULL,"
@@ -29,10 +30,12 @@ final class BackupStore extends SQLiteOpenHelper {
         db.execSQL("CREATE TABLE receipt(chat INTEGER NOT NULL, marker TEXT NOT NULL,"
             + " id INTEGER NOT NULL, sent INTEGER NOT NULL, PRIMARY KEY(chat,marker))");
         createMediaTables(db);
+        createCopyChoices(db);
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
         if (oldVersion == 1) createMediaTables(db);
+        if (oldVersion < 3) createCopyChoices(db);
     }
 
     private static void createMediaTables(SQLiteDatabase db) {
@@ -40,6 +43,57 @@ final class BackupStore extends SQLiteOpenHelper {
             + " uri TEXT NOT NULL, PRIMARY KEY(owner,chat,uri))");
         db.execSQL("CREATE TABLE media_digest(chat INTEGER NOT NULL, message INTEGER NOT NULL,"
             + " digest TEXT NOT NULL, PRIMARY KEY(chat,message))");
+    }
+
+    private static void createCopyChoices(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE copy_choice(owner INTEGER NOT NULL,chat INTEGER NOT NULL,marker TEXT NOT NULL,"
+            + " uri TEXT NOT NULL,existing TEXT NOT NULL,decision INTEGER NOT NULL,PRIMARY KEY(owner,chat,marker))");
+    }
+
+    void link(long owner, long chat, String name, String uri) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            db.execSQL("INSERT OR IGNORE INTO folder VALUES(?,?,?,?,?)",
+                new Object[]{"telegram:" + chat, name, chat, owner, "Telegram folder"});
+            ContentValues values = new ContentValues();
+            values.put("uri", uri);
+            values.put("status", "Existing Telegram album linked");
+            if (db.update("folder", values, "owner=? AND chat=?",
+                    new String[]{Long.toString(owner), Long.toString(chat)}) != 1) {
+                throw new IllegalStateException("This album belongs to a different account.");
+            }
+            db.setTransactionSuccessful();
+        } finally { db.endTransaction(); }
+    }
+
+    int copyChoice(long owner, long chat, String marker) {
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT decision FROM copy_choice WHERE owner=? AND chat=? AND marker=?",
+                new String[]{Long.toString(owner), Long.toString(chat), marker})) {
+            return c.moveToFirst() ? c.getInt(0) : -1;
+        }
+    }
+
+    void addCopyChoice(long owner, long chat, String marker, String uri, String existing) {
+        getWritableDatabase().execSQL("INSERT OR IGNORE INTO copy_choice VALUES(?,?,?,?,?,0)",
+            new Object[]{owner, chat, marker, uri, existing});
+    }
+
+    List<CopyChoice> copyChoices(long owner) {
+        ArrayList<CopyChoice> choices = new ArrayList<>();
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT chat,marker,uri,existing,decision FROM copy_choice WHERE owner=? AND decision=0",
+                new String[]{Long.toString(owner)})) {
+            while (c.moveToNext()) choices.add(new CopyChoice(c.getLong(0), c.getString(1), c.getString(2),
+                c.getString(3), c.getInt(4)));
+        }
+        return choices;
+    }
+
+    void decide(long owner, CopyChoice choice, boolean upload) {
+        getWritableDatabase().execSQL("UPDATE copy_choice SET decision=? WHERE owner=? AND chat=? AND marker=?",
+            new Object[]{upload ? 1 : 2, owner, choice.chat(), choice.marker()});
     }
 
     void ensureAlbum(long owner, long chat, String name) {
