@@ -24,7 +24,8 @@ final class Updates {
     static void check(MainActivity activity) {
         activity.toast("Checking GitHub Releases…");
         activity.background(() -> {
-            HttpURLConnection metadata = connect("https://api.github.com/repos/" + REPO + "/releases/latest");
+            HttpURLConnection metadata = connect(NetworkPolicy.require(activity),
+                "https://api.github.com/repos/" + REPO + "/releases/latest");
             JSONObject release;
             try (var stream = metadata.getInputStream()) {
                 release = new JSONObject(new String(readLimited(stream, 1_000_000), StandardCharsets.UTF_8));
@@ -54,8 +55,9 @@ final class Updates {
         activity.background(() -> {
             File directory = new File(activity.getCacheDir(), "update");
             if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("Unable to store the update.");
+            var network = NetworkPolicy.require(activity);
+            HttpURLConnection connection = connect(network, url);
             File apk = File.createTempFile("update-", ".apk", directory);
-            HttpURLConnection connection = connect(url);
             boolean verified = false;
             try (var stream = connection.getInputStream(); var output = new FileOutputStream(apk)) {
                 MessageDigest sha = MessageDigest.getInstance("SHA-256");
@@ -63,6 +65,9 @@ final class Updates {
                 byte[] buffer = new byte[128 * 1024];
                 int n;
                 while ((n = stream.read(buffer)) != -1) {
+                    if (!network.equals(NetworkPolicy.select(activity))) {
+                        throw new IOException("The connection changed. Check for the update again.");
+                    }
                     total += n;
                     if (total > MAX_APK) throw new IOException("Update APK is too large.");
                     sha.update(buffer, 0, n);
@@ -114,8 +119,8 @@ final class Updates {
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
     }
 
-    private static HttpURLConnection connect(String address) throws IOException {
-        HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
+    private static HttpURLConnection connect(android.net.Network network, String address) throws IOException {
+        HttpURLConnection connection = (HttpURLConnection) network.openConnection(new URL(address));
         connection.setConnectTimeout(15_000);
         connection.setReadTimeout(30_000);
         connection.setRequestProperty("User-Agent", "Telegram-Folder-Backup-Android");

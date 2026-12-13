@@ -499,11 +499,27 @@ public final class MainActivity extends Activity {
             }
         });
         card.addView(automatic);
-        card.addView(text("Automatic backup runs about every 6 hours when charging on unmetered Wi-Fi. Upload all now works on your active connection.", 14, MUTED, false));
+        var mobile = new android.widget.Switch(this);
+        mobile.setText("Upload using mobile data");
+        mobile.setTextColor(INK);
+        mobile.setMinHeight(dp(48));
+        mobile.setChecked(NetworkPolicy.mobileAllowed(this));
+        mobile.setOnCheckedChangeListener((view, enabled) -> {
+            telegram.settings().edit().putBoolean(NetworkPolicy.MOBILE_DATA, enabled).apply();
+            telegram.networkPreferenceChanged();
+            if (!telegram.settings().getBoolean("paused", false)) SyncWorker.schedule(this, true);
+        });
+        card.addView(mobile);
+        card.addView(text("Wi-Fi is used first. This switch also allows Telegram previews and app updates to use mobile data.",
+            14, MUTED, false));
         if (telegram.ready()) card.addView(button("Sign out of Telegram", TINT, BLUE, () ->
             new AlertDialog.Builder(this).setTitle("Sign out of Telegram?")
                 .setMessage("Scheduled uploads stop. Your existing Telegram groups and files stay in your account.")
                 .setNegativeButton("Cancel", null).setPositiveButton("Sign out", (dialog, which) -> {
+                    if (NetworkPolicy.select(this) == null) {
+                        toast(NetworkPolicy.waitingMessage(this));
+                        return;
+                    }
                     SyncWorker.stop(this);
                     telegram.logOut();
                 }).show()));
@@ -523,7 +539,11 @@ public final class MainActivity extends Activity {
             if (telegram.settings().getInt("id", 0) == 0 || !telegram.error.isEmpty()) {
                 card.addView(text("Create Telegram API credentials for this app, then enter them here.", 15, MUTED, false));
                 card.addView(button("Open my.telegram.org", TINT, BLUE, () ->
-                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://my.telegram.org/apps")))));
+                    background(() -> {
+                        NetworkPolicy.require(this);
+                        runOnUiThread(() ->
+                            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://my.telegram.org/apps"))));
+                    })));
                 EditText id = input("API ID", InputType.TYPE_CLASS_NUMBER);
                 EditText hash = input("API hash", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
                 card.addView(id);

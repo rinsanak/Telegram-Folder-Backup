@@ -111,21 +111,19 @@ public final class SyncWorker extends Worker {
         var manager = WorkManager.getInstance(context);
         if (enabled) {
             DebugLog.event(context, DebugLog.Event.BACKUP_SCHEDULED);
-            NetworkRequest wifi = new NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-                .build();
-            Constraints conditions = new Constraints.Builder()
-                .setRequiredNetworkRequest(wifi, NetworkType.UNMETERED)
-                .setRequiresCharging(true)
-                .setRequiresStorageNotLow(true)
-                .build();
+            var constraints = new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED)
+                .setRequiresStorageNotLow(true);
+            if (Build.VERSION.SDK_INT >= 28 && !NetworkPolicy.mobileAllowed(context)) {
+                NetworkRequest wifi = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build();
+                constraints.setRequiredNetworkRequest(wifi, NetworkType.CONNECTED);
+            }
             manager.enqueueUniquePeriodicWork(SCHEDULE, ExistingPeriodicWorkPolicy.UPDATE,
                 new PeriodicWorkRequest.Builder(SyncWorker.class, 6, TimeUnit.HOURS)
                     .addTag(Dashboard.AUTOMATIC_TAG)
                     .setInputData(new Data.Builder().putBoolean(AUTOMATIC, true).build())
-                    .setConstraints(conditions)
+                    .setConstraints(constraints.build())
                     .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.MINUTES)
                     .build());
         } else {
@@ -163,6 +161,10 @@ public final class SyncWorker extends Worker {
             return Result.success();
         }
         if (getInputData().getBoolean(REFRESH, false)) return countFolders(context);
+        if (NetworkPolicy.select(context) == null) {
+            DebugLog.event(context, DebugLog.Event.BACKUP_WAITING_FOR_NETWORK);
+            return Result.retry();
+        }
         if (Telegram.waitSeconds(context) > 0) {
             DebugLog.event(context, DebugLog.Event.BACKUP_DEFERRED);
             return Result.retry();
@@ -207,23 +209,36 @@ public final class SyncWorker extends Worker {
                     return Result.success();
                 }
                 var index = new CloudIndex(telegram, store, owner, store.folders(owner));
+                boolean foreground = true;
                 try {
                     setForegroundAsync(notification("Preparing backups")).get(20, TimeUnit.SECONDS);
                 } catch (InterruptedException e) {
                     throw e;
                 } catch (Exception e) {
                     DebugLog.failure(context, DebugLog.Event.BACKUP_FAILED, e);
-                    run.finish("Android could not start the background upload. Open TeleKeep and tap Retry or Back up now.");
-                    return getRunAttemptCount() < 2 ? Result.retry() : Result.failure();
+                    foreground = false;
                 }
-                boolean retry = (retryChat == 0 || retryOnly)
-                    && syncPicks(telegram, store, owner, index, run, retryOnly, failedItems);
+                // WorkManager enforces a shorter runtime when Android denies the foreground service.
+                long deadline = foreground ? Long.MAX_VALUE
+                    : android.os.SystemClock.elapsedRealtime() + TimeUnit.MINUTES.toMillis(6);
+                boolean retry;
+                try {
+                    retry = (retryChat == 0 || retryOnly)
+                        && syncPicks(telegram, store, owner, index, run, retryOnly, failedItems, deadline);
+                } catch (ResumeBackup e) {
+                    run.finish(e.getMessage());
+                    return Result.retry();
+                }
                 if (Telegram.waitSeconds(context) > 0) {
                     run.finish(MainActivity.error(new Telegram.RateWaitException(Telegram.waitSeconds(context))));
                     return Result.retry();
                 }
                 if (!picksOnly) {
                     for (BackupStore.Folder folder : folders) {
+                        if (android.os.SystemClock.elapsedRealtime() >= deadline) {
+                            run.finish("Backup will continue in the next run");
+                            return Result.retry();
+                        }
                         if (!folder.linked()) continue;
                         var targets = failedItems.stream().filter(f -> !f.pick() && f.chat() == folder.chat())
                             .collect(java.util.stream.Collectors.toList());
@@ -234,14 +249,16 @@ public final class SyncWorker extends Worker {
                             DebugLog.event(context, DebugLog.Event.FOLDER_SCAN_STARTED);
                             validateGroup(telegram, folder.chat());
                             store.status(folder.chat(), "Scanning");
-                            setForegroundAsync(notification(folder.name())).get(20, TimeUnit.SECONDS);
                             int count = retryOnly
-                                ? retryFiles(telegram, store, folder, index, run, targets)
-                                : syncFolder(telegram, store, folder, index, run);
+                                ? retryFiles(telegram, store, folder, index, run, targets, deadline)
+                                : syncFolder(telegram, store, folder, index, run, deadline);
                             store.status(folder.chat(), count == 0 ? "Scan complete" : "Uploaded " + count + " new files");
                             DebugLog.event(context, DebugLog.Event.FOLDER_SCAN_FINISHED, count);
                         } catch (InterruptedException e) {
                             throw e;
+                        } catch (ResumeBackup e) {
+                            run.finish(e.getMessage());
+                            return Result.retry();
                         } catch (Exception e) {
                             DebugLog.failure(context, DebugLog.Event.FOLDER_SCAN_FAILED, e);
                             String issue = MainActivity.error(e);
@@ -254,6 +271,7 @@ public final class SyncWorker extends Worker {
                 }
                 long delay = Telegram.waitSeconds(context);
                 run.finish(delay > 0 ? new Telegram.RateWaitException(delay).getMessage()
+                    : NetworkPolicy.select(context) == null ? NetworkPolicy.waitingMessage(context)
                     : retry ? "Finished with failed files" : "Finished");
                 boolean willRetry = delay > 0 || (retry && getRunAttemptCount() < 5);
                 DebugLog.event(context, willRetry ? DebugLog.Event.BACKUP_DEFERRED : DebugLog.Event.BACKUP_FINISHED);
@@ -270,7 +288,8 @@ public final class SyncWorker extends Worker {
     }
 
     private boolean syncPicks(Telegram telegram, BackupStore store, long owner, CloudIndex index,
-                              Dashboard.Run run, boolean retryOnly, java.util.List<Dashboard.Failure> failures) throws Exception {
+                              Dashboard.Run run, boolean retryOnly, java.util.List<Dashboard.Failure> failures,
+                              long deadline) throws Exception {
         var resolver = getApplicationContext().getContentResolver();
         boolean failed = false;
         long verified = 0;
@@ -279,6 +298,7 @@ public final class SyncWorker extends Worker {
         for (BackupStore.Pick pick : store.queued(owner)) {
             if (retryOnly && failures.stream().noneMatch(f -> f.pick() && f.chat() == pick.chat()
                     && f.uri().equals(pick.uri()))) continue;
+            checkWindow(deadline);
             if (isStopped() || !telegram.ready()) throw new InterruptedException();
             Uri uri = Uri.parse(pick.uri());
             File original = null;
@@ -326,6 +346,19 @@ public final class SyncWorker extends Worker {
             }
         }
         return failed;
+    }
+
+    private void checkWindow(long deadline) throws ResumeBackup {
+        if (NetworkPolicy.select(getApplicationContext()) == null) {
+            throw new ResumeBackup(NetworkPolicy.waitingMessage(getApplicationContext()));
+        }
+        if (android.os.SystemClock.elapsedRealtime() >= deadline) {
+            throw new ResumeBackup("Backup will continue in the next run");
+        }
+    }
+
+    private static final class ResumeBackup extends IOException {
+        ResumeBackup(String message) { super(message); }
     }
 
     static File privateFile(Context context, Uri uri) throws IOException {
@@ -450,7 +483,7 @@ public final class SyncWorker extends Worker {
     }
 
     private int syncFolder(Telegram telegram, BackupStore store, BackupStore.Folder folder,
-                           CloudIndex index, Dashboard.Run run) throws Exception {
+                           CloudIndex index, Dashboard.Run run, long deadline) throws Exception {
         var entries = scanFolder(folder);
         run.scanned(folder.chat(), folder.uri(), entries.values().stream().map(SyncWorker::localMedia)
             .collect(java.util.stream.Collectors.toList()));
@@ -458,6 +491,7 @@ public final class SyncWorker extends Worker {
         int count = 0;
         int failures = 0;
         for (var item : entries.entrySet()) {
+            checkWindow(deadline);
             if (isStopped() || !telegram.ready()) throw new InterruptedException();
             run.discovered(folder.chat());
             Documents.Entry entry = item.getValue();
@@ -485,7 +519,7 @@ public final class SyncWorker extends Worker {
     }
 
     private int retryFiles(Telegram telegram, BackupStore store, BackupStore.Folder folder,
-                           CloudIndex index, Dashboard.Run run, java.util.List<Dashboard.Failure> failures)
+                           CloudIndex index, Dashboard.Run run, java.util.List<Dashboard.Failure> failures, long deadline)
             throws Exception {
         int count = 0;
         int errors = 0;
@@ -494,6 +528,7 @@ public final class SyncWorker extends Worker {
         run.scanned(folder.chat(), folder.uri(), entries.values().stream().map(SyncWorker::localMedia)
             .collect(java.util.stream.Collectors.toList()));
         for (Dashboard.Failure failure : failures) {
+            checkWindow(deadline);
             if (isStopped() || !telegram.ready()) throw new InterruptedException();
             run.discovered(folder.chat());
             run.active(folder.chat(), failure.path());

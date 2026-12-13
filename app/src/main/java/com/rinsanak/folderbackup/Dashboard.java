@@ -4,9 +4,6 @@ import android.content.Context;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
-import android.net.ConnectivityManager;
-import android.net.NetworkCapabilities;
-import android.os.BatteryManager;
 import android.text.format.DateFormat;
 import android.text.format.Formatter;
 import android.view.View;
@@ -396,16 +393,13 @@ final class Dashboard {
     }
 
     private static String status(Context context, Snapshot snapshot, List<WorkInfo> jobs) {
+        long delay = Telegram.waitSeconds(context);
+        if (delay > 0) return new Telegram.RateWaitException(delay).getMessage();
+        if (NetworkPolicy.select(context) == null) return NetworkPolicy.waitingMessage(context);
         if (isActive(snapshot, jobs)) return snapshot.kind() + " in progress";
         if (jobs.stream().anyMatch(job -> job.getState() == WorkInfo.State.RUNNING)) return "Preparing backup";
         boolean manualQueued = jobs.stream().anyMatch(job -> !job.getState().isFinished() && !automatic(job));
-        ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
-        NetworkCapabilities network = connectivity == null ? null
-            : connectivity.getNetworkCapabilities(connectivity.getActiveNetwork());
         if (manualQueued) {
-            if (network == null || !network.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-                return "Waiting for a network connection";
-            }
             if (jobs.stream().anyMatch(job -> job.getState() == WorkInfo.State.ENQUEUED && !automatic(job)
                     && job.getRunAttemptCount() > 0 && job.getNextScheduleTimeMillis() > System.currentTimeMillis())) {
                 return "Waiting to retry";
@@ -421,12 +415,6 @@ final class Dashboard {
                 job.getId().toString().equals(snapshot.work()) && job.getState().isFinished())) {
             return "Backup interrupted";
         }
-        if (network == null || !network.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                || !network.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) {
-            return "Automatic backup requires unmetered Wi-Fi";
-        }
-        BatteryManager battery = context.getSystemService(BatteryManager.class);
-        if (battery != null && !battery.isCharging()) return "Automatic backup requires charging";
         return jobs.stream().anyMatch(job -> !job.getState().isFinished() && automatic(job))
             ? "Waiting for the next automatic backup" : "Ready to back up";
     }

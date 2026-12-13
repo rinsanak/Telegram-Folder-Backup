@@ -25,6 +25,7 @@ final class Telegram {
     private long nextSend;
     private static final String WAIT_UNTIL = "upload_wait_until";
     private volatile Client client;
+    private android.net.Network boundNetwork;
     private final ConcurrentHashMap<String, CompletableFuture<TdApi.Message>> uploads =
         new ConcurrentHashMap<>();
     volatile TdApi.AuthorizationState state;
@@ -39,11 +40,31 @@ final class Telegram {
             // TDLib can still open the session with the default log settings.
         }
         restart();
+        NetworkPolicy.observe(context, () -> {
+            if (applyNetwork(false)) stateListener.run();
+        });
     }
 
     synchronized void restart() {
         loggingOut = false;
         client = Client.create(this::onUpdate, null, null);
+        applyNetwork(true);
+    }
+
+    void networkPreferenceChanged() { applyNetwork(true); }
+
+    private synchronized boolean applyNetwork(boolean resend) {
+        var selected = NetworkPolicy.select(context);
+        if (selected != null) {
+            var manager = context.getSystemService(android.net.ConnectivityManager.class);
+            if (manager == null || !manager.bindProcessToNetwork(selected)) selected = null;
+        }
+        if (!resend && java.util.Objects.equals(selected, boundNetwork)) return false;
+        boundNetwork = selected;
+        // A lost Wi-Fi binding stays in place. TDLib also closes its connections when offline.
+        client.send(new TdApi.SetNetworkType(selected == null ? new TdApi.NetworkTypeNone()
+            : new TdApi.NetworkTypeOther()), ignored -> {});
+        return true;
     }
 
     static SharedPreferences preferences(Context context) {
@@ -98,6 +119,12 @@ final class Telegram {
 
     void authorize(TdApi.Function<?> function) {
         error = "";
+        if (!(function instanceof TdApi.SetTdlibParameters) && NetworkPolicy.select(context) == null) {
+            if (function instanceof TdApi.LogOut) loggingOut = false;
+            error = NetworkPolicy.waitingMessage(context);
+            stateListener.run();
+            return;
+        }
         DebugLog.telegram(context, DebugLog.Event.TELEGRAM_AUTH_REQUEST, function.getClass(), null);
         client.send(function, result -> {
             if (result instanceof TdApi.Error e) {
@@ -192,8 +219,14 @@ final class Telegram {
     }
 
     <T extends TdApi.Object> T request(TdApi.Function<T> operation, int timeoutSeconds) throws Exception {
+        boolean local = operation instanceof TdApi.GetMe || operation instanceof TdApi.GetFile
+            || operation instanceof TdApi.CancelDownloadFile || operation instanceof TdApi.DeleteFile;
+        if (!local) requireNetwork();
         CompletableFuture<T> future = new CompletableFuture<>();
-        if (operation instanceof TdApi.SendMessage || operation instanceof TdApi.ResendMessages) waitForSendSlot();
+        if (operation instanceof TdApi.SendMessage || operation instanceof TdApi.ResendMessages) {
+            waitForSendSlot();
+            requireNetwork();
+        }
         var operationType = operation.getClass();
         long started = android.os.SystemClock.elapsedRealtime();
         boolean download = operation instanceof TdApi.DownloadFile;
@@ -219,6 +252,11 @@ final class Telegram {
                 android.os.SystemClock.elapsedRealtime() - started);
             throw e;
         }
+    }
+
+    private synchronized void requireNetwork() throws java.io.IOException {
+        applyNetwork(false);
+        if (boundNetwork == null) throw new java.io.IOException(NetworkPolicy.waitingMessage(context));
     }
 
     TdApi.Message sendDocument(long chat, String marker, String caption, TdApi.InputFile source,
