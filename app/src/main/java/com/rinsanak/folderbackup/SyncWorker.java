@@ -38,6 +38,9 @@ public final class SyncWorker extends Worker {
     private static final String RETRY_ONLY = "retry_only";
     private static final String RETRY_PICKS_WORK = "telekeep-retry-pending-picks";
     private static final String RETRY_FAILURES_WORK = "telekeep-retry-failed-files";
+    private static final String FOLDER_WORK = "telekeep-folder-work";
+    private static final String FOLDER_CHAT = "folder_chat";
+    static final String REFRESH = "telekeep-refresh-counts";
     private enum Outcome { SENT, CONFIRMED, SKIPPED, WAITING }
     private record Directory(String id, String path) {}
     private static final ReentrantLock BACKUP_LOCK = new ReentrantLock();
@@ -60,12 +63,24 @@ public final class SyncWorker extends Worker {
 
     static void enqueueFolderRetry(Context context, long chat) {
         DebugLog.event(context, DebugLog.Event.FOLDER_RETRY_QUEUED);
+        enqueueFolder(context, chat, true);
+    }
+
+    static void enqueueFolder(Context context, long chat, boolean retry) {
         var request = new OneTimeWorkRequest.Builder(SyncWorker.class)
             .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-            .setInputData(new Data.Builder().putBoolean(RETRY_ONLY, true).putLong("retry_chat", chat).build())
-            .addTag(Dashboard.RETRY_TAG).build();
-        WorkManager.getInstance(context).enqueueUniqueWork(RETRY_FAILURES_WORK + "/" + chat,
-            ExistingWorkPolicy.KEEP, request);
+            .setBackoffCriteria(BackoffPolicy.LINEAR, 10, TimeUnit.SECONDS)
+            .setInputData(new Data.Builder().putBoolean(RETRY_ONLY, retry).putLong(FOLDER_CHAT, chat).build())
+            .addTag(FOLDER_WORK);
+        if (retry) request.addTag(Dashboard.RETRY_TAG);
+        WorkManager.getInstance(context).enqueueUniqueWork(FOLDER_WORK + "/" + chat,
+            ExistingWorkPolicy.KEEP, request.build());
+    }
+
+    static void refreshCounts(Context context, long owner) {
+        var request = new OneTimeWorkRequest.Builder(SyncWorker.class).addTag(REFRESH)
+            .setInputData(new Data.Builder().putBoolean(REFRESH, true).putLong("count_owner", owner).build()).build();
+        WorkManager.getInstance(context).enqueueUniqueWork(REFRESH, ExistingWorkPolicy.KEEP, request);
     }
 
     static void retryPending(Context context) {
@@ -123,6 +138,9 @@ public final class SyncWorker extends Worker {
         manager.cancelUniqueWork(SYNC);
         manager.cancelUniqueWork(RETRY_PICKS_WORK);
         manager.cancelUniqueWork(RETRY_FAILURES_WORK);
+        manager.cancelAllWorkByTag(Dashboard.RETRY_TAG);
+        manager.cancelAllWorkByTag(FOLDER_WORK);
+        manager.cancelUniqueWork(REFRESH);
         schedule(context, false);
     }
 
@@ -144,6 +162,7 @@ public final class SyncWorker extends Worker {
         if (preferences.getInt("id", 0) == 0 || (automatic && preferences.getBoolean("paused", false))) {
             return Result.success();
         }
+        if (getInputData().getBoolean(REFRESH, false)) return countFolders(context);
         if (Telegram.waitSeconds(context) > 0) {
             DebugLog.event(context, DebugLog.Event.BACKUP_DEFERRED);
             return Result.retry();
@@ -174,7 +193,7 @@ public final class SyncWorker extends Worker {
             boolean picksOnly = getInputData().getBoolean(PICKS_ONLY, false);
             boolean automatic = getInputData().getBoolean(AUTOMATIC, false);
             var failedItems = retryOnly ? Dashboard.failures(context, owner) : java.util.Collections.<Dashboard.Failure>emptyList();
-            long retryChat = getInputData().getLong("retry_chat", 0);
+            long retryChat = getInputData().getLong(FOLDER_CHAT, getInputData().getLong("retry_chat", 0));
             if (retryChat != 0) failedItems = failedItems.stream().filter(item -> item.chat() == retryChat)
                 .collect(java.util.stream.Collectors.toList());
             if (retryOnly && failedItems.isEmpty()) return Result.success();
@@ -182,13 +201,23 @@ public final class SyncWorker extends Worker {
             try (BackupStore store = new BackupStore(context);
                  Dashboard.Run run = Dashboard.begin(context, owner, getId(), kind)) {
                 var folders = store.folders(owner);
+                if (retryChat != 0) folders.removeIf(folder -> folder.chat() != retryChat);
                 if (folders.isEmpty()) {
                     run.finish("No linked folders");
                     return Result.success();
                 }
-                var index = new CloudIndex(telegram, store, owner, folders);
-                setForegroundAsync(notification("Preparing backups")).get(20, TimeUnit.SECONDS);
-                boolean retry = syncPicks(telegram, store, owner, index, run, retryOnly, failedItems);
+                var index = new CloudIndex(telegram, store, owner, store.folders(owner));
+                try {
+                    setForegroundAsync(notification("Preparing backups")).get(20, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    throw e;
+                } catch (Exception e) {
+                    DebugLog.failure(context, DebugLog.Event.BACKUP_FAILED, e);
+                    run.finish("Android could not start the background upload. Open TeleKeep and tap Retry or Back up now.");
+                    return getRunAttemptCount() < 2 ? Result.retry() : Result.failure();
+                }
+                boolean retry = (retryChat == 0 || retryOnly)
+                    && syncPicks(telegram, store, owner, index, run, retryOnly, failedItems);
                 if (Telegram.waitSeconds(context) > 0) {
                     run.finish(MainActivity.error(new Telegram.RateWaitException(Telegram.waitSeconds(context))));
                     return Result.retry();
@@ -327,6 +356,58 @@ public final class SyncWorker extends Worker {
             Documents.mediaType(entry.mime(), entry.name()), entry.size(), entry.modified());
     }
 
+    private static String marker(Documents.Entry entry) throws Exception {
+        return BackupStore.tag(entry.uri().getAuthority() + "/" + entry.id(), entry.size(), entry.modified());
+    }
+
+    private Result countFolders(Context context) {
+        long owner = getInputData().getLong("count_owner", 0);
+        if (owner == 0) return Result.failure();
+        Telegram telegram = Telegram.get(context);
+        var connectivity = context.getSystemService(android.net.ConnectivityManager.class);
+        var network = connectivity == null ? null : connectivity.getNetworkCapabilities(connectivity.getActiveNetwork());
+        boolean online = telegram.ready() && network != null
+            && network.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+        boolean failed = false;
+        try (BackupStore store = new BackupStore(context)) {
+            var folders = store.folders(owner);
+            var cloud = new CloudIndex(telegram, store, owner, folders);
+            for (BackupStore.Folder folder : folders) {
+                if (!folder.linked()) continue;
+                try {
+                    var entries = scanFolder(folder);
+                    store.recordLinkedScan(owner, folder.chat(), folder.uri(), entries.values().stream()
+                        .map(SyncWorker::localMedia).collect(java.util.stream.Collectors.toList()));
+                    java.util.Set<String> remote = java.util.Collections.emptySet();
+                    if (online) {
+                        try {
+                            remote = cloud.markers(folder.chat());
+                        } catch (InterruptedException e) {
+                            throw e;
+                        } catch (Exception e) {
+                            DebugLog.failure(context, DebugLog.Event.COUNTS_REFRESH_FAILED, e);
+                        }
+                    }
+                    for (Documents.Entry entry : entries.values()) {
+                        if (isStopped()) return Result.failure();
+                        String key = marker(entry);
+                        var receipt = store.receipt(folder.chat(), key);
+                        if (remote.contains(key) || (receipt != null && receipt.sent())) {
+                            store.confirmLinkedMedia(owner, folder.chat(), localMedia(entry));
+                        }
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return Result.failure();
+                } catch (Exception e) {
+                    failed = true;
+                    DebugLog.failure(context, DebugLog.Event.COUNTS_REFRESH_FAILED, e);
+                }
+            }
+        }
+        return failed ? Result.failure() : Result.success();
+    }
+
     static void validateGroup(Telegram telegram, long chatId) throws Exception {
         TdApi.Chat chat = telegram.request(new TdApi.GetChat(chatId), 30);
         if (!(chat.type instanceof TdApi.ChatTypeSupergroup type)) throw new IOException("Invalid backup group.");
@@ -340,7 +421,7 @@ public final class SyncWorker extends Worker {
         }
     }
 
-    private java.util.Map<String, Documents.Entry> scanFolder(Telegram telegram, BackupStore.Folder folder)
+    private java.util.Map<String, Documents.Entry> scanFolder(BackupStore.Folder folder)
             throws Exception {
         var resolver = getApplicationContext().getContentResolver();
         Uri tree = Uri.parse(folder.uri());
@@ -353,7 +434,7 @@ public final class SyncWorker extends Worker {
         var entries = new java.util.LinkedHashMap<String, Documents.Entry>();
         directories.add(new Directory(DocumentsContract.getTreeDocumentId(tree), ""));
         while (!directories.isEmpty()) {
-            if (isStopped() || !telegram.ready()) throw new InterruptedException();
+            if (isStopped() || Thread.currentThread().isInterrupted()) throw new InterruptedException();
             Directory directory = directories.removeFirst();
             if (!seen.add(directory.id())) continue;
             for (Documents.Entry entry : Documents.children(resolver, tree, directory.id())) {
@@ -370,7 +451,7 @@ public final class SyncWorker extends Worker {
 
     private int syncFolder(Telegram telegram, BackupStore store, BackupStore.Folder folder,
                            CloudIndex index, Dashboard.Run run) throws Exception {
-        var entries = scanFolder(telegram, folder);
+        var entries = scanFolder(folder);
         run.scanned(folder.chat(), folder.uri(), entries.values().stream().map(SyncWorker::localMedia)
             .collect(java.util.stream.Collectors.toList()));
         DebugLog.event(getApplicationContext(), DebugLog.Event.BACKUP_DISCOVERED, entries.size());
@@ -408,7 +489,7 @@ public final class SyncWorker extends Worker {
             throws Exception {
         int count = 0;
         int errors = 0;
-        var entries = scanFolder(telegram, folder);
+        var entries = scanFolder(folder);
         DebugLog.event(getApplicationContext(), DebugLog.Event.RETRY_SOURCE_SCAN, entries.size());
         run.scanned(folder.chat(), folder.uri(), entries.values().stream().map(SyncWorker::localMedia)
             .collect(java.util.stream.Collectors.toList()));
@@ -441,8 +522,7 @@ public final class SyncWorker extends Worker {
 
     private Outcome syncFile(Telegram telegram, BackupStore store, long chat, long owner, Documents.Entry entry,
                              String relativePath, File original, CloudIndex index, Dashboard.Run run) throws Exception {
-        String marker = BackupStore.tag(entry.uri().getAuthority() + "/" + entry.id(),
-            entry.size(), entry.modified());
+        String marker = marker(entry);
         BackupStore.Receipt receipt = store.receipt(chat, marker);
         if (receipt != null && receipt.sent()) return Outcome.CONFIRMED;
 

@@ -10,7 +10,8 @@ import java.util.concurrent.ExecutionException;
 import org.drinkless.tdlib.TdApi;
 
 final class CloudIndex {
-    private record Album(Map<String, Long> hashes, List<AlbumFiles.Media> legacy) {}
+    private record Album(Map<String, Long> hashes, List<AlbumFiles.Media> legacy,
+                         java.util.Set<String> markers) {}
     private final Telegram telegram;
     private final BackupStore store;
     private final long owner;
@@ -29,12 +30,14 @@ final class CloudIndex {
         if (existing != null) return existing;
         var hashes = new HashMap<String, Long>();
         var legacy = new ArrayList<AlbumFiles.Media>();
+        var markers = new java.util.HashSet<String>();
         long from = 0;
         do {
             var page = AlbumFiles.historyPage(telegram, chat, owner, from);
             for (TdApi.Message message : page.messages) {
                 AlbumFiles.Media media = AlbumFiles.media(message, "");
                 if (media == null) continue;
+                markers.add(media.marker());
                 String hash = media.digest() == null ? store.digest(chat, media.id()) : media.digest();
                 if (hash == null) legacy.add(media);
                 else hashes.put(hash, media.id());
@@ -42,9 +45,13 @@ final class CloudIndex {
             if (page.nextFromMessageId == from) break;
             from = page.nextFromMessageId;
         } while (from != 0);
-        Album loaded = new Album(hashes, legacy);
+        Album loaded = new Album(hashes, legacy, markers);
         albums.put(chat, loaded);
         return loaded;
+    }
+
+    java.util.Set<String> markers(long chat) throws Exception {
+        return album(chat).markers();
     }
 
     long find(long chat, String digest, long size, boolean includeLegacy) throws Exception {

@@ -119,10 +119,15 @@ public final class MainActivity extends Activity {
         var previous = latestWork;
         latestWork = jobs;
         if (telegram == null || !telegram.ready() || jobs == null) return;
-        boolean finished = jobs.stream().anyMatch(job -> job.getState().isFinished()
+        var completed = jobs.stream().filter(job -> job.getState().isFinished()
             && (previous == null || previous.stream().noneMatch(old ->
-                old.getId().equals(job.getId()) && old.getState() == job.getState())));
-        if (finished && (tab == 0 && !showingDashboard || tab == 1 && archive.canRefresh())) render();
+                old.getId().equals(job.getId()) && old.getState() == job.getState())))
+            .collect(java.util.stream.Collectors.toList());
+        if (previous != null && completed.stream().anyMatch(job -> job.getTags().contains(SyncWorker.REFRESH)
+                && job.getState() == androidx.work.WorkInfo.State.FAILED)) {
+            toast("Some folders could not be scanned. Check folder access.");
+        }
+        if (!completed.isEmpty() && (tab == 0 && !showingDashboard || tab == 1 && archive.canRefresh())) render();
     };
 
     @Override protected void onDestroy() {
@@ -228,7 +233,9 @@ public final class MainActivity extends Activity {
                 showingDashboard = false;
                 render();
             }));
-            Dashboard.show(this, body, token, owner, () -> latestWork);
+            Dashboard.show(this, body, token, owner, () -> latestWork == null ? null : latestWork.stream()
+                .filter(job -> !job.getTags().contains(SyncWorker.REFRESH))
+                .collect(java.util.stream.Collectors.toList()));
         } else if (tab == 0) backup();
         else if (tab == 1) archive.show(body, token, owner);
         else archive.showDuplicates(body, token, owner);
@@ -238,14 +245,25 @@ public final class MainActivity extends Activity {
         LinearLayout heading = new LinearLayout(this);
         heading.setGravity(Gravity.CENTER_VERTICAL);
         heading.addView(text("Folders", 24, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
-        heading.addView(iconButton(R.drawable.ic_archive_more, "More folder options", () ->
+        Button more = button("More", BG, BLUE, () ->
             new AlertDialog.Builder(this).setItems(
                 new String[]{"Backup activity", "Create empty folder", "Reconnect existing backup"},
                 (dialog, choice) -> {
                     if (choice == 0) openDashboard();
                     else if (choice == 1) folderName("Create Telegram folder", "", name -> addFolder(null, name, owner));
                     else chooseReconnectAlbum();
-                }).show()));
+                }).show());
+        heading.addView(more, new LinearLayout.LayoutParams(-2, -2));
+        boolean refreshing = latestWork != null && latestWork.stream()
+            .anyMatch(job -> job.getTags().contains(SyncWorker.REFRESH) && !job.getState().isFinished());
+        Button refresh = button(refreshing ? "Scanning…" : "Refresh", TINT, BLUE, () -> {});
+        refresh.setEnabled(!refreshing);
+        refresh.setOnClickListener(view -> {
+            refresh.setText("Scanning…");
+            refresh.setEnabled(false);
+            SyncWorker.refreshCounts(this, owner);
+        });
+        heading.addView(refresh, new LinearLayout.LayoutParams(-2, -2));
         body.addView(heading);
         LinearLayout actions = new LinearLayout(this);
         Button backup = button("Back up now", BLUE, Color.WHITE, () -> {
@@ -285,6 +303,7 @@ public final class MainActivity extends Activity {
             description.addView(text(folder.name(), 17, INK, true));
             Dashboard.LocalCounts totals = counts.get(folder.chat());
             if (totals != null) description.addView(text(totals.summary(), 13, MUTED, false));
+            else if (folder.linked()) description.addView(text("Tap Refresh to count files", 13, MUTED, false));
             int failed = failures.getOrDefault(folder.chat(), 0);
             description.addView(text(failed > 0 ? failed + " failed" : folder.status(),
                 13, failed > 0 ? 0xffa42839 : MUTED, false));
@@ -292,12 +311,11 @@ public final class MainActivity extends Activity {
                 Button retry = button("Retry", TINT, BLUE, () -> {
                     requestNotifications();
                     SyncWorker.enqueueFolderRetry(this, folder.chat());
+                    toast("Retry requested for " + folder.name());
                     openDashboard();
                 });
                 line.addView(retry, new LinearLayout.LayoutParams(-2, -2));
             }
-            line.addView(iconButton(R.drawable.ic_archive_more, "Options for " + folder.name(),
-                () -> showFolderOptions(folder, failed)));
             row.addView(line);
             row.setContentDescription("Open " + folder.name());
             row.setOnClickListener(view -> {
@@ -306,7 +324,7 @@ public final class MainActivity extends Activity {
                 render();
             });
             row.setOnLongClickListener(view -> {
-                renameAlbum(folder.owner(), folder.chat(), folder.name());
+                showFolderOptions(folder, failed);
                 return true;
             });
             body.addView(row);
@@ -616,9 +634,11 @@ public final class MainActivity extends Activity {
                 if (tree == null) store.ensureAlbum(account, group.id, name);
                 else store.add(new BackupStore.Folder(tree.toString(), name, group.id, account, "Waiting to upload"));
                 runOnUiThread(() -> {
-                    if (tree != null && !telegram.settings().getBoolean("paused", false)) {
+                    if (tree != null) {
                         requestNotifications();
-                        SyncWorker.schedule(this, true);
+                        SyncWorker.enqueueFolder(this, group.id, false);
+                        if (!telegram.settings().getBoolean("paused", false)) SyncWorker.schedule(this, true);
+                        toast("First backup queued for " + name);
                     }
                     render();
                 });
