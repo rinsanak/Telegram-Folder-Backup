@@ -141,10 +141,7 @@ public final class SyncWorker extends Worker {
         if (!BACKUP_LOCK.tryLock()) return automatic ? Result.success() : Result.retry();
         try {
             DebugLog.event(context, DebugLog.Event.BACKUP_STARTED, getRunAttemptCount());
-            Result result = runBackup(context);
-            DebugLog.event(context, result instanceof Result.Success ? DebugLog.Event.BACKUP_FINISHED
-                : DebugLog.Event.BACKUP_DEFERRED);
-            return result;
+            return runBackup(context);
         } finally {
             BACKUP_LOCK.unlock();
         }
@@ -213,7 +210,9 @@ public final class SyncWorker extends Worker {
                 long delay = Telegram.waitSeconds(context);
                 run.finish(delay > 0 ? new Telegram.RateWaitException(delay).getMessage()
                     : retry ? "Finished with failed files" : "Finished");
-                return delay > 0 || (retry && getRunAttemptCount() < 5) ? Result.retry() : Result.success();
+                boolean willRetry = delay > 0 || (retry && getRunAttemptCount() < 5);
+                DebugLog.event(context, willRetry ? DebugLog.Event.BACKUP_DEFERRED : DebugLog.Event.BACKUP_FINISHED);
+                return willRetry ? Result.retry() : Result.success();
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
