@@ -5,10 +5,14 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.content.Context;
 import android.content.pm.ServiceInfo;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.DocumentsContract;
+import androidx.work.BackoffPolicy;
 import androidx.work.Constraints;
+import androidx.work.Data;
 import androidx.work.ExistingPeriodicWorkPolicy;
 import androidx.work.ExistingWorkPolicy;
 import androidx.work.ForegroundInfo;
@@ -23,11 +27,14 @@ import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.HashSet;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import org.drinkless.tdlib.TdApi;
 
 public final class SyncWorker extends Worker {
     private static final String SYNC = "folder-backup-sync";
     private static final String SCHEDULE = "folder-backup-schedule";
+    private static final String AUTOMATIC = "automatic";
+    private static final ReentrantLock BACKUP_LOCK = new ReentrantLock();
     static final String DESCRIPTION = "Created by Telegram Folder Backup.";
 
     public SyncWorker(Context context, WorkerParameters parameters) { super(context, parameters); }
@@ -41,9 +48,22 @@ public final class SyncWorker extends Worker {
     static void schedule(Context context, boolean enabled) {
         var manager = WorkManager.getInstance(context);
         if (enabled) {
-            manager.enqueueUniquePeriodicWork(SCHEDULE, ExistingPeriodicWorkPolicy.KEEP,
-                new PeriodicWorkRequest.Builder(Tick.class, 15, TimeUnit.MINUTES)
-                    .setInitialDelay(15, TimeUnit.MINUTES).build());
+            NetworkRequest wifi = new NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                .build();
+            Constraints conditions = new Constraints.Builder()
+                .setRequiredNetworkRequest(wifi, NetworkType.UNMETERED)
+                .setRequiresCharging(true)
+                .setRequiresStorageNotLow(true)
+                .build();
+            manager.enqueueUniquePeriodicWork(SCHEDULE, ExistingPeriodicWorkPolicy.UPDATE,
+                new PeriodicWorkRequest.Builder(SyncWorker.class, 6, TimeUnit.HOURS)
+                    .setInputData(new Data.Builder().putBoolean(AUTOMATIC, true).build())
+                    .setConstraints(conditions)
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.MINUTES)
+                    .build());
         } else {
             manager.cancelUniqueWork(SCHEDULE);
         }
@@ -54,23 +74,34 @@ public final class SyncWorker extends Worker {
         schedule(context, false);
     }
 
+    // WorkManager may still have a v1.0.0 schedule referencing this class.
     public static final class Tick extends Worker {
         public Tick(Context context, WorkerParameters parameters) { super(context, parameters); }
 
         @Override public Result doWork() {
-            if (!Telegram.get(getApplicationContext()).settings().getBoolean("paused", false)) {
-                enqueue(getApplicationContext());
-            }
+            Context context = getApplicationContext();
+            schedule(context, !Telegram.preferences(context).getBoolean("paused", false));
             return Result.success();
         }
     }
 
     @Override public Result doWork() {
         Context context = getApplicationContext();
-        Telegram telegram = Telegram.get(context);
-        if (telegram.settings().getInt("id", 0) == 0) {
+        boolean automatic = getInputData().getBoolean(AUTOMATIC, false);
+        var preferences = Telegram.preferences(context);
+        if (preferences.getInt("id", 0) == 0 || (automatic && preferences.getBoolean("paused", false))) {
             return Result.success();
         }
+        if (!BACKUP_LOCK.tryLock()) return automatic ? Result.success() : Result.retry();
+        try {
+            return runBackup(context);
+        } finally {
+            BACKUP_LOCK.unlock();
+        }
+    }
+
+    private Result runBackup(Context context) {
+        Telegram telegram = Telegram.get(context);
         try {
             for (int i = 0; i < 30 && !telegram.ready() && !isStopped(); i++) {
                 if (telegram.state instanceof TdApi.AuthorizationStateWaitPhoneNumber) return Result.success();

@@ -43,8 +43,12 @@ final class Telegram {
         client = Client.create(this::onUpdate, null, null);
     }
 
-    SharedPreferences settings() {
+    static SharedPreferences preferences(Context context) {
         return context.getSharedPreferences("telegram", Context.MODE_PRIVATE);
+    }
+
+    SharedPreferences settings() {
+        return preferences(context);
     }
 
     boolean ready() { return state instanceof TdApi.AuthorizationStateReady; }

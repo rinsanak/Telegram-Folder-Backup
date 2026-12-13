@@ -55,7 +55,7 @@ public final class MainActivity extends Activity {
         archive = new Archive(this, telegram);
         render();
         stateChanged();
-        syncProgress = androidx.work.WorkManager.getInstance(this).getWorkInfosForUniqueWorkLiveData("folder-backup-sync");
+        syncProgress = androidx.work.WorkManager.getInstance(this).getWorkInfosByTagLiveData(SyncWorker.class.getName());
         syncProgress.observeForever(workObserver);
     }
 
@@ -77,6 +77,11 @@ public final class MainActivity extends Activity {
         if (telegram.ready()) {
             if (owner == 0) background(() -> {
                 owner = telegram.request(new TdApi.GetMe(), 45).id;
+                try (BackupStore store = new BackupStore(this)) {
+                    if (!store.folders(owner).isEmpty()) {
+                        SyncWorker.schedule(this, !telegram.settings().getBoolean("paused", false));
+                    }
+                }
                 runOnUiThread(this::render);
             });
             else if (!authState.equals("ready")) render();
@@ -178,13 +183,16 @@ public final class MainActivity extends Activity {
         automatic.setChecked(!telegram.settings().getBoolean("paused", false));
         automatic.setOnCheckedChangeListener((view, enabled) -> {
             telegram.settings().edit().putBoolean("paused", !enabled).apply();
-            if (enabled) {
-                SyncWorker.schedule(this, true);
-                if (telegram.ready()) SyncWorker.enqueue(this);
-            } else SyncWorker.stop(this);
+            if (!enabled) {
+                SyncWorker.schedule(this, false);
+            } else if (owner != 0) {
+                try (BackupStore store = new BackupStore(this)) {
+                    if (!store.folders(owner).isEmpty()) SyncWorker.schedule(this, true);
+                }
+            }
         });
         card.addView(automatic);
-        card.addView(text("Android schedules background scans about every 15 minutes when conditions allow.", 14, MUTED, false));
+        card.addView(text("Automatic backup runs about every 6 hours when charging on unmetered Wi-Fi. Upload all now works on your active connection.", 14, MUTED, false));
         if (telegram.ready()) card.addView(button("Sign out of Telegram", TINT, BLUE, () ->
             new AlertDialog.Builder(this).setTitle("Sign out of Telegram?")
                 .setMessage("Scheduled uploads stop. Your existing Telegram groups and files stay in your account.")
@@ -317,7 +325,6 @@ public final class MainActivity extends Activity {
                     if (!telegram.settings().getBoolean("paused", false)) {
                         requestNotifications();
                         SyncWorker.schedule(this, true);
-                        SyncWorker.enqueue(this);
                     }
                     render();
                 });
