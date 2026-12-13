@@ -521,7 +521,7 @@ public final class SyncWorker extends Worker {
     }
 
     private boolean folderEnabled(long chat) {
-        return telegram.settings().getBoolean("folder_enabled_" + chat, true);
+        return Telegram.preferences(getApplicationContext()).getBoolean("folder_enabled_" + chat, true);
     }
 
     private int retryFiles(Telegram telegram, BackupStore store, BackupStore.Folder folder,

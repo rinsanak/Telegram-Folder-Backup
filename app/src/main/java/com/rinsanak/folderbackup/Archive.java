@@ -742,7 +742,7 @@ final class Archive {
             });
         });
         body.addView(scan);
-        LinearLayout duplicateActions = activity.toolbar();
+        LinearLayout duplicateActions = toolbar();
         var selectAll = activity.button("Select all", MainActivity.TINT, MainActivity.BLUE, () -> {});
         var moveSelected = activity.button("Move selected", MainActivity.TINT, MainActivity.BLUE, () -> {});
         selectAll.setOnClickListener(view -> {
