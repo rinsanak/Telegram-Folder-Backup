@@ -42,13 +42,7 @@ final class Updates {
                 if (!url.equals(asset.getString("browser_download_url"))) throw new IOException("Invalid update URL.");
                 String hash = asset.optString("digest");
                 if (!hash.matches("sha256:[a-f0-9]{64}")) throw new IOException("GitHub has not published an APK checksum.");
-                activity.runOnUiThread(() -> {
-                    if (activity.isDestroyed()) return;
-                    new AlertDialog.Builder(activity).setTitle("Update to " + tag)
-                        .setMessage("Download the signed APK from GitHub and open Android's installer.")
-                        .setNegativeButton("Cancel", null)
-                        .setPositiveButton("Download", (dialog, which) -> download(activity, url, hash.substring(7))).show();
-                });
+                download(activity, url, hash.substring(7));
                 return;
             }
             throw new IOException("This release has no compatible APK.");
@@ -104,7 +98,7 @@ final class Updates {
         if (activity.isDestroyed()) return;
         if (!activity.getPackageManager().canRequestPackageInstalls()) {
             new AlertDialog.Builder(activity).setTitle("Allow APK installation")
-                .setMessage("Enable Allow from this source for Folder Backup. Then return here and tap Install.")
+                .setMessage("Enable Allow from this source for TeleKeep. Then return here and tap Install.")
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Open settings", (dialog, which) -> {
                     activity.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,

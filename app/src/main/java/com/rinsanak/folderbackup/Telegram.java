@@ -134,8 +134,9 @@ final class Telegram {
         return future.get(timeoutSeconds, TimeUnit.SECONDS);
     }
 
-    TdApi.Message upload(long chat, String marker, File source, TdApi.InputThumbnail thumbnail,
-                         long previous, java.util.function.LongConsumer recordPending) throws Exception {
+    TdApi.Message sendDocument(long chat, String marker, String caption, TdApi.InputFile source,
+                               TdApi.InputThumbnail thumbnail, long previous,
+                               java.util.function.LongConsumer recordPending) throws Exception {
         CompletableFuture<TdApi.Message> future = new CompletableFuture<>();
         String key = chat + "/" + marker;
         if (uploads.putIfAbsent(key, future) != null) throw new IllegalStateException("Already uploading");
@@ -166,8 +167,8 @@ final class Telegram {
                 options.fromBackground = true;
                 pending = request(new TdApi.SendMessage(chat, null, null, options, null,
                     new TdApi.InputMessageDocument(new TdApi.InputDocument(
-                        new TdApi.InputFileLocal(source.getAbsolutePath()), thumbnail, true),
-                        new TdApi.FormattedText(marker, new TdApi.TextEntity[0]))), 45);
+                        source, thumbnail, true),
+                        new TdApi.FormattedText(caption, new TdApi.TextEntity[0]))), 45);
             }
             recordPending.accept(pending.id);
             if (pending.sendingState == null) return pending;

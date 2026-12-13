@@ -1,4 +1,4 @@
-# Telegram Folder Backup
+# TeleKeep
 
 An Android app that copies files from selected device folders into separate private Telegram groups. It uses the Telegram user account you sign in with through TDLib.
 
@@ -6,23 +6,18 @@ An Android app that copies files from selected device folders into separate priv
 
 1. Download **FolderBackup.apk** from [GitHub Releases](https://github.com/rinsanak/Telegram-Folder-Backup/releases/latest) on Android 8 or later. Open the APK to install it.
 2. Create Telegram application credentials at [my.telegram.org/apps](https://my.telegram.org/apps) and enter the API ID and API hash in the app. Then sign in using your Telegram phone number, verification code, and two-step password if enabled. Existing Telegram app sessions work alongside this app. The API ID and hash are entered once per device.
-3. Tap **Add folder** and choose a folder using Android's folder picker. Confirm the destination before the app creates its private group. Repeat for other folders.
-4. **Upload all now** scans every connected folder, including subfolders. **Automatic upload** in Settings schedules rescans about every six hours when the phone is charging on unmetered Wi-Fi and has enough free storage. Android may defer a scan until the requirements are met. **Upload all now** works on your active internet connection, even when automatic uploads are off.
-5. Open **Gallery** to browse uploaded originals by folder. Tap a file to download and open it. Albums can also be discovered from the same Telegram account on another device. Android folder grants are device-specific and must be set up again for new backups.
-6. Use **Settings → Update now** for later APK versions. Android may ask you to allow installs from Folder Backup and confirm the update.
+3. On **Home**, use **Add phone folder** to link a device folder. Automatic backup and **Upload all now** recursively scan it and every accessible subfolder. Only photos and videos are uploaded. Each linked folder sends its media to a private Telegram group.
+4. Use **Create empty folder** on Home to make a Telegram album without linking a phone folder. Open any album in **Gallery** and tap **+** to pick individual photos and videos to upload. Long-press a folder to rename it.
+5. Long-press a Gallery photo or video to start selecting. Tap more items to select them, then use **Move selected** to choose a destination. A move places a Telegram copy in the destination and waits for confirmation before removing the source message. Phone files stay in their original locations.
+6. In **Duplicates**, select **Scan for duplicates**. It groups uploads with identical file contents, even if their names differ. Each group includes a copy to keep and actions to permanently remove the other Telegram copies. Some files from v1.0.x must be downloaded once to verify their contents.
+7. **Automatic upload** schedules scans approximately every six hours when the phone is charging on unmetered Wi-Fi and has enough free storage. Android may delay these scans. **Upload all now** and Gallery **+** work over the active connection.
+8. Tap the download icon on **Home** to fetch the latest compatible signed APK from GitHub. Confirm installation in Android. Version information is in **Settings**.
 
 Android lets you pick accessible folders such as DCIM, Pictures, Movies and Documents. Its file picker restricts the storage root, Download root and other apps' private directories on newer Android versions. Originals are uploaded as documents to retain their bytes and filenames where possible. Telegram applies its normal file and request limits. The app checks that each backup group is private, has only the signed-in account as a member, and has auto-delete disabled. The selected files are stored in Telegram cloud chats. GitHub stores the app source and APK releases.
 
-## Planned for the next update
+## Release notes
 
-- [ ] Add a **+** button inside each Gallery folder. Let the user select files manually and upload them to that folder’s linked Telegram group.
-- [ ] Detect duplicate files among uploads using identical file contents, including copies with different filenames.
-- [ ] Show duplicate uploads in a separate **Duplicates** tab. Identify the folder for each copy and let the user delete selected Telegram copies while keeping the originals on the phone.
-
-- [ ] Rename the app to a short, distinctive name. **TeleKeep** is a working suggestion.
-- [ ] Design a new Android launcher icon to match the new name.
-
-Implement these items and publish the APK when the owner requests the next update.
+**v1.1.0** adds the TeleKeep name and icon, photos-and-videos-only uploads, empty albums, manual additions, album renaming, multi-select moves, a Duplicates tab, and the Home update icon. Existing Telegram groups, phone-folder links, and upload receipts carry over from v1.0.x.
 
 ## Build and release
 
@@ -48,11 +43,12 @@ For handoff, give the new maintainer access to this repository and let them run 
 | Persistent folder permissions and file enumeration | `Documents.java` |
 | Folder mappings and upload receipts | `BackupStore.java` |
 | Background scheduling, Telegram group validation and upload staging | `SyncWorker.java` |
-| Backup, Gallery and Settings tabs | `MainActivity.java` |
+| Home, Gallery, Duplicates and Settings navigation | `MainActivity.java` |
 | Remote albums, pagination and previews | `Archive.java` |
+| Telegram moves and exact duplicate checks | `AlbumFiles.java` |
 | GitHub updater and APK verification | `Updates.java` |
 | Android build, signing and publish pipeline | `.github/workflows/android.yml` |
 
 Folder mappings are tied to the Telegram account ID. Upload receipts are keyed by group, Android document identity, size and modification time. The worker stages the original temporarily because TDLib opens local paths. On send confirmation it records the Telegram message ID and removes the staged file. Pending sends can resume, and recent ambiguous sends are reconciled by the metadata fingerprint in their Telegram caption. Providers that return unchanged size and modification time after a content edit will require a new file identity for that edit to be detected. Gallery shows uploaded files even if the original local folder is unavailable. Downloaded previews and opened files can be cached by TDLib.
 
-Before changing a release, sign into a test account on a real Android phone, select two sample folders with a nested photo, video and PDF, verify that each private group gets its own originals, run the manual upload twice, test background scheduling and check that Gallery opens the files. For updater changes, verify an actual upgrade between two production-signed versions.
+Before changing a release, sign into a test account on a real Android phone, select two sample folders with a nested photo, video and PDF, verify that each private group gets its own original photos and videos while excluding the PDF, and run the scan twice. Test a manual upload to a new empty album, long-press rename, multi-select moves, duplicate detection after renaming an identical file, and deletion while the keeper stays available. Verify the charging-only schedule and Gallery playback. For updater changes, verify an actual upgrade between two production-signed versions.

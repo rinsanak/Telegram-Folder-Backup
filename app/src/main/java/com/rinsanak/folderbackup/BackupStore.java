@@ -14,20 +14,87 @@ import org.drinkless.tdlib.TdApi;
 final class BackupStore extends SQLiteOpenHelper {
     static final String GROUP_PREFIX = "Folder Backup • ";
     static final String TAG = "tfbackup";
-    record Folder(String uri, String name, long chat, long owner, String status) {}
+    static final Object PICK_LOCK = new Object();
+    record Folder(String uri, String name, long chat, long owner, String status) {
+        boolean linked() { return uri.startsWith("content://"); }
+    }
+    record Pick(long chat, String uri) {}
     record Receipt(long id, boolean sent) {}
 
-    BackupStore(Context context) { super(context, "backup.db", null, 1); }
+    BackupStore(Context context) { super(context, "backup.db", null, 2); }
 
     @Override public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE folder(uri TEXT NOT NULL, name TEXT NOT NULL, chat INTEGER NOT NULL,"
             + " owner INTEGER NOT NULL, status TEXT NOT NULL, PRIMARY KEY(uri,owner), UNIQUE(chat))");
         db.execSQL("CREATE TABLE receipt(chat INTEGER NOT NULL, marker TEXT NOT NULL,"
             + " id INTEGER NOT NULL, sent INTEGER NOT NULL, PRIMARY KEY(chat,marker))");
+        createMediaTables(db);
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        throw new IllegalStateException("Database migration is missing");
+        if (oldVersion == 1) createMediaTables(db);
+    }
+
+    private static void createMediaTables(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE media_pick(owner INTEGER NOT NULL, chat INTEGER NOT NULL,"
+            + " uri TEXT NOT NULL, PRIMARY KEY(owner,chat,uri))");
+        db.execSQL("CREATE TABLE media_digest(chat INTEGER NOT NULL, message INTEGER NOT NULL,"
+            + " digest TEXT NOT NULL, PRIMARY KEY(chat,message))");
+    }
+
+    void ensureAlbum(long owner, long chat, String name) {
+        getWritableDatabase().execSQL("INSERT OR IGNORE INTO folder VALUES(?,?,?,?,?)",
+            new Object[]{"telegram:" + chat, name, chat, owner, "Telegram folder"});
+    }
+
+    void rename(long owner, long chat, String name) {
+        getWritableDatabase().execSQL("UPDATE folder SET name=? WHERE owner=? AND chat=?",
+            new Object[]{name, owner, chat});
+    }
+
+    void queue(long owner, long chat, List<String> uris) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            for (String uri : uris) db.execSQL("INSERT OR IGNORE INTO media_pick VALUES(?,?,?)",
+                new Object[]{owner, chat, uri});
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    List<Pick> queued(long owner) {
+        ArrayList<Pick> picks = new ArrayList<>();
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT chat,uri FROM media_pick WHERE owner=? ORDER BY rowid",
+                new String[]{Long.toString(owner)})) {
+            while (c.moveToNext()) picks.add(new Pick(c.getLong(0), c.getString(1)));
+        }
+        return picks;
+    }
+
+    boolean finishPick(long owner, Pick pick) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.delete("media_pick", "owner=? AND chat=? AND uri=?", new String[]{
+            Long.toString(owner), Long.toString(pick.chat()), pick.uri()});
+        try (Cursor c = db.rawQuery("SELECT 1 FROM media_pick WHERE uri=? LIMIT 1",
+                new String[]{pick.uri()})) {
+            return !c.moveToFirst();
+        }
+    }
+
+    String digest(long chat, long message) {
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT digest FROM media_digest WHERE chat=? AND message=?",
+                new String[]{Long.toString(chat), Long.toString(message)})) {
+            return c.moveToFirst() ? c.getString(0) : null;
+        }
+    }
+
+    void digest(long chat, long message, String digest) {
+        getWritableDatabase().execSQL("INSERT OR REPLACE INTO media_digest VALUES(?,?,?)",
+            new Object[]{chat, message, digest});
     }
 
     List<Folder> folders(long owner) {
@@ -76,18 +143,22 @@ final class BackupStore extends SQLiteOpenHelper {
 
     static String markerOf(TdApi.Message message) {
         if (!(message.content instanceof TdApi.MessageDocument document)) return null;
-        String text = document.caption.text;
-        return text.matches(TAG + "[0-9a-f]{64}") ? text : null;
+        String marker = document.caption.text.split("\n", 2)[0];
+        return marker.matches(TAG + "[0-9a-f]{64}") ? marker : null;
     }
 
     static String tag(String identity, long size, long modified) throws Exception {
         byte[] digest = MessageDigest.getInstance("SHA-256").digest(
             (identity + "\n" + size + "\n" + modified).getBytes(StandardCharsets.UTF_8));
-        StringBuilder tag = new StringBuilder(TAG);
-        for (byte value : digest) {
-            tag.append(Character.forDigit((value >>> 4) & 15, 16));
-            tag.append(Character.forDigit(value & 15, 16));
+        return TAG + hex(digest);
+    }
+
+    static String hex(byte[] bytes) {
+        StringBuilder result = new StringBuilder(bytes.length * 2);
+        for (byte value : bytes) {
+            result.append(Character.forDigit((value >>> 4) & 15, 16));
+            result.append(Character.forDigit(value & 15, 16));
         }
-        return tag.toString();
+        return result.toString();
     }
 }

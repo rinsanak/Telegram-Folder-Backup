@@ -7,6 +7,8 @@ import android.net.Uri;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import android.util.Size;
+import android.webkit.MimeTypeMap;
+import java.util.Locale;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -45,6 +47,43 @@ final class Documents {
         return files;
     }
 
+    static Entry picked(ContentResolver resolver, Uri uri) throws IOException {
+        try (Cursor c = resolver.query(uri, COLUMNS, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                String id = c.getString(0);
+                String name = c.getString(1);
+                return new Entry(uri, id == null ? uri.toString() : id,
+                    name == null ? "file" : name, c.getString(2),
+                    c.isNull(3) ? -1 : c.getLong(3), c.getLong(4));
+            }
+        }
+        throw new IOException("This file could not be opened. Pick it again.");
+    }
+
+    static String mediaType(String mime, String name) {
+        if ((mime == null || mime.isEmpty() || "application/octet-stream".equals(mime))
+                && name != null && name.lastIndexOf('.') >= 0) {
+            String extension = name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
+            mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
+        }
+        if (mime != null && mime.startsWith("image/")) return "Photo";
+        if (mime != null && mime.startsWith("video/")) return "Video";
+        return null;
+    }
+
+    static String digest(File file) throws Exception {
+        var sha = java.security.MessageDigest.getInstance("SHA-256");
+        try (InputStream in = new java.io.FileInputStream(file)) {
+            byte[] buffer = new byte[128 * 1024];
+            int count;
+            while ((count = in.read(buffer)) != -1) {
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                sha.update(buffer, 0, count);
+            }
+        }
+        return BackupStore.hex(sha.digest());
+    }
+
     static String safeName(String name) {
         String cleaned = name.replaceAll("[/\\\\\\p{Cntrl}]", "_");
         if (cleaned.trim().isEmpty() || cleaned.equals(".") || cleaned.equals("..")) return "file";
@@ -54,16 +93,17 @@ final class Documents {
             ? cleaned.substring(extension) : "");
     }
 
-    static void copy(ContentResolver resolver, Entry entry, File target) throws IOException {
+    static String copy(ContentResolver resolver, Entry entry, File target) throws Exception {
+        var sha = java.security.MessageDigest.getInstance("SHA-256");
         File temporary = new File(target.getParentFile(), "copy-" + target.getName());
         try {
             try (InputStream in = resolver.openInputStream(entry.uri());
-                 FileOutputStream out = new FileOutputStream(temporary)) {
+                 var out = new java.security.DigestOutputStream(new FileOutputStream(temporary), sha)) {
                 if (in == null) throw new IOException("Android could not open the file.");
                 byte[] buffer = new byte[128 * 1024];
                 int count;
                 while ((count = in.read(buffer)) != -1) {
-                    if (Thread.currentThread().isInterrupted()) throw new IOException("Upload was stopped.");
+                    if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
                     out.write(buffer, 0, count);
                 }
             }
@@ -71,14 +111,14 @@ final class Documents {
                 throw new IOException("File changed during the scan.");
             }
             if (!temporary.renameTo(target)) throw new IOException("Unable to stage this file.");
+            return BackupStore.hex(sha.digest());
         } finally {
             temporary.delete();
         }
     }
 
     static TdApi.InputThumbnail thumbnail(ContentResolver resolver, Entry entry, File file) {
-        if (android.os.Build.VERSION.SDK_INT < 29 || entry.mime() == null ||
-            !(entry.mime().startsWith("image/") || entry.mime().startsWith("video/"))) return null;
+        if (android.os.Build.VERSION.SDK_INT < 29 || mediaType(entry.mime(), entry.name()) == null) return null;
         try {
             Bitmap bitmap = resolver.loadThumbnail(entry.uri(), new Size(260, 260), null);
             try (FileOutputStream out = new FileOutputStream(file)) {

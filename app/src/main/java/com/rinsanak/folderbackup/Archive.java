@@ -1,6 +1,8 @@
 package com.rinsanak.folderbackup;
 
+import android.app.AlertDialog;
 import android.content.Intent;
+import android.graphics.Color;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.net.Uri;
@@ -11,9 +13,8 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import androidx.core.content.FileProvider;
 import java.io.File;
-import java.time.Instant;
-import java.time.ZoneId;
-import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -23,6 +24,12 @@ import org.drinkless.tdlib.TdApi;
 final class Archive {
     private final MainActivity activity;
     private final Telegram telegram;
+    private final AlbumFiles files;
+    private final LinkedHashMap<Long, AlbumFiles.Media> selected = new LinkedHashMap<>();
+    private final LinkedHashMap<Long, LinearLayout> tiles = new LinkedHashMap<>();
+    private Button move;
+    private Button clear;
+    private boolean changing;
     private long chatId;
     private String title;
     private final ExecutorService thumbnails = Executors.newFixedThreadPool(2);
@@ -30,12 +37,19 @@ final class Archive {
     Archive(MainActivity activity, Telegram telegram) {
         this.activity = activity;
         this.telegram = telegram;
+        files = new AlbumFiles(activity, telegram);
     }
 
-    void closeAlbum() { chatId = 0; }
+    void closeAlbum() {
+        chatId = 0;
+        selected.clear();
+        tiles.clear();
+    }
     void close() { thumbnails.shutdownNow(); }
+    boolean canRefresh() { return selected.isEmpty() && !changing; }
 
     void openAlbum(long chat, String name) {
+        if (chatId != chat) closeAlbum();
         chatId = chat;
         title = name;
     }
@@ -47,7 +61,26 @@ final class Archive {
                 closeAlbum();
                 activity.redraw();
             }));
-            body.addView(activity.text(title, 25, MainActivity.INK, true));
+            var heading = activity.text(title, 25, MainActivity.INK, true);
+            heading.setOnLongClickListener(view -> {
+                activity.renameAlbum(owner, chat, title);
+                return true;
+            });
+            LinearLayout header = new LinearLayout(activity);
+            header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+            header.addView(activity.iconButton(com.rinsanak.folderbackup.R.drawable.ic_add, "Add photos and videos",
+                () -> activity.pickMedia(chat, title)));
+            body.addView(header);
+            tiles.clear();
+            move = activity.button("Move selected", MainActivity.BLUE, Color.WHITE, () -> chooseDestination(owner, token));
+            clear = activity.button("Clear selection", MainActivity.TINT, MainActivity.BLUE, () -> {
+                selected.clear();
+                updateSelection();
+            });
+            body.addView(move);
+            body.addView(clear);
+            updateSelection();
             loadPage(body, token, chat, owner, 0);
             return;
         }
@@ -75,10 +108,15 @@ final class Archive {
                 for (var folder : folders.entrySet()) {
                     LinearLayout card = activity.card();
                     card.addView(activity.text(folder.getValue(), 20, MainActivity.INK, true));
-                    card.addView(activity.button("Open album", MainActivity.TINT, MainActivity.BLUE, () -> {
+                    card.setContentDescription("Open " + folder.getValue());
+                    card.setOnClickListener(v -> {
                         openAlbum(folder.getKey(), folder.getValue());
                         activity.redraw();
-                    }));
+                    });
+                    card.setOnLongClickListener(v -> {
+                        activity.renameAlbum(owner, folder.getKey(), folder.getValue());
+                        return true;
+                    });
                     body.addView(card);
                 }
             });
@@ -112,9 +150,7 @@ final class Archive {
         body.addView(status);
         activity.io.execute(() -> {
             try {
-                TdApi.FoundChatMessages results = telegram.request(new TdApi.SearchChatMessages(chat,
-                    null, "", new TdApi.MessageSenderUser(owner), from, 0, 45,
-                    new TdApi.SearchMessagesFilterDocument()), 45);
+                TdApi.FoundChatMessages results = files.page(chat, owner, from);
                 activity.runOnUiThread(() -> {
                     if (!activity.visible(token)) return;
                     body.removeView(status);
@@ -141,13 +177,14 @@ final class Archive {
         LinearLayout row = null;
         int index = 0;
         for (TdApi.Message message : results.messages) {
-            if (BackupStore.markerOf(message) == null || message.sendingState != null
-                    || !(message.content instanceof TdApi.MessageDocument entry)) continue;
+            AlbumFiles.Media item = AlbumFiles.media(message, title);
+            if (item == null) continue;
             if (index % 2 == 0) {
                 row = new LinearLayout(activity);
                 body.addView(row);
             }
-            LinearLayout tile = tile(entry.document, message.date, token);
+            LinearLayout tile = tile(item, token);
+            tiles.put(item.id(), tile);
             LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(0, -2, 1);
             cell.setMargins(activity.dp(3), activity.dp(5), activity.dp(3), activity.dp(5));
             row.addView(tile, cell);
@@ -167,7 +204,8 @@ final class Archive {
         }
     }
 
-    private LinearLayout tile(TdApi.Document document, int timestamp, int token) {
+    private LinearLayout tile(AlbumFiles.Media entry, int token) {
+        TdApi.Document document = entry.document();
         LinearLayout tile = activity.card();
         ImageView image = new ImageView(activity);
         image.setBackground(activity.shape(MainActivity.TINT, 10));
@@ -176,15 +214,17 @@ final class Archive {
         image.setImageResource(android.R.drawable.ic_menu_save);
         image.setPadding(0, activity.dp(28), 0, activity.dp(28));
         tile.addView(image, new LinearLayout.LayoutParams(-1, activity.dp(104)));
-        var name = activity.text(document.fileName, 14, MainActivity.INK, true);
-        name.setMaxLines(2);
-        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        tile.addView(name);
-        String date = DateTimeFormatter.ofPattern("dd MMM yyyy").format(
-            Instant.ofEpochSecond(timestamp).atZone(ZoneId.systemDefault()));
-        tile.addView(activity.text(date, 12, MainActivity.MUTED, false));
-        tile.setContentDescription("Open " + document.fileName);
-        tile.setOnClickListener(view -> open(document));
+        tile.addView(activity.text(entry.label(activity), 14, MainActivity.INK, true));
+        tile.setContentDescription(entry.label(activity));
+        tile.setOnClickListener(view -> {
+            if (selected.isEmpty()) open(document);
+            else toggle(entry);
+        });
+        tile.setOnLongClickListener(view -> {
+            toggle(entry);
+            return true;
+        });
+        styleTile(tile, selected.containsKey(entry.id()));
 
         if (document.thumbnail != null) thumbnails.execute(() -> {
             if (activity.isDestroyed()) return;
@@ -204,6 +244,157 @@ final class Archive {
             }
         });
         return tile;
+    }
+
+    private void toggle(AlbumFiles.Media entry) {
+        if (changing) return;
+        if (selected.remove(entry.id()) == null) selected.put(entry.id(), entry);
+        updateSelection();
+    }
+
+    private void styleTile(LinearLayout tile, boolean checked) {
+        tile.setBackground(activity.shape(checked ? MainActivity.TINT : Color.WHITE, 16));
+        tile.setSelected(checked);
+    }
+
+    private void updateSelection() {
+        for (var tile : tiles.entrySet()) styleTile(tile.getValue(), selected.containsKey(tile.getKey()));
+        move.setText("Move selected (" + selected.size() + ")");
+        move.setVisibility(selected.isEmpty() ? View.GONE : View.VISIBLE);
+        clear.setVisibility(selected.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
+    void renamed(long chat, String name) {
+        if (chatId == chat) title = name;
+    }
+
+    private LinkedHashMap<Long, String> albums(long owner) throws Exception {
+        LinkedHashMap<Long, String> albums = new LinkedHashMap<>();
+        try (BackupStore store = new BackupStore(activity)) {
+            for (BackupStore.Folder folder : store.folders(owner)) albums.put(folder.chat(), folder.name());
+        }
+        loadGroups(albums, new TdApi.ChatListMain());
+        loadGroups(albums, new TdApi.ChatListArchive());
+        return albums;
+    }
+
+    private void chooseDestination(long owner, int token) {
+        if (changing || selected.isEmpty()) return;
+        changing = true;
+        long origin = chatId;
+        List<AlbumFiles.Media> selection = new ArrayList<>(selected.values());
+        activity.io.execute(() -> {
+            try {
+                var albums = albums(owner);
+                albums.remove(origin);
+                activity.runOnUiThread(() -> {
+                    changing = false;
+                    if (!activity.visible(token)) return;
+                    if (albums.isEmpty()) {
+                        activity.toast("Create another folder on Home first.");
+                        return;
+                    }
+                    var destinations = new ArrayList<>(albums.keySet());
+                    new AlertDialog.Builder(activity).setTitle("Move to folder")
+                        .setItems(albums.values().toArray(new String[0]),
+                            (dialog, which) -> moveSelected(selection, destinations.get(which), owner, token))
+                        .setNegativeButton("Cancel", null).show();
+                });
+            } catch (Exception e) {
+                activity.runOnUiThread(() -> changing = false);
+                activity.toast(MainActivity.error(e));
+            }
+        });
+    }
+
+    private void moveSelected(List<AlbumFiles.Media> selection, long destination, long owner, int token) {
+        changing = true;
+        activity.toast("Moving " + selection.size() + " items in Telegram…");
+        activity.io.execute(() -> {
+            int moved = 0;
+            String issue = "";
+            for (AlbumFiles.Media item : selection) {
+                try {
+                    files.move(item, destination, owner);
+                    moved++;
+                } catch (Exception e) {
+                    issue = MainActivity.error(e);
+                    break;
+                }
+            }
+            int count = moved;
+            String error = issue;
+            activity.runOnUiThread(() -> {
+                changing = false;
+                activity.toast("Moved " + count + " of " + selection.size() + (error.isEmpty() ? "" : ". " + error));
+                if (activity.visible(token)) {
+                    selected.clear();
+                    activity.redraw();
+                }
+            });
+        });
+    }
+
+    void showDuplicates(LinearLayout body, int token, long owner) {
+        body.addView(activity.text("Duplicate uploads", 25, MainActivity.INK, true));
+        body.addView(activity.text("Find Telegram copies with exactly the same file contents.", 15, MainActivity.MUTED, false));
+        var results = activity.column();
+        Button scan = activity.button("Scan for duplicates", MainActivity.BLUE, Color.WHITE, () -> {});
+        scan.setOnClickListener(view -> {
+            scan.setEnabled(false);
+            results.removeAllViews();
+            var status = activity.text("Checking uploaded files…", 15, MainActivity.MUTED, false);
+            results.addView(status);
+            activity.io.execute(() -> {
+                try {
+                    var duplicates = files.duplicates(albums(owner), owner);
+                    activity.runOnUiThread(() -> {
+                        if (!activity.visible(token)) return;
+                        scan.setEnabled(true);
+                        status.setText(duplicates.isEmpty() ? "No duplicates found." : "");
+                        for (var group : duplicates) renderDuplicates(results, group);
+                    });
+                } catch (Exception e) {
+                    activity.runOnUiThread(() -> {
+                        if (!activity.visible(token)) return;
+                        scan.setEnabled(true);
+                        status.setText(MainActivity.error(e));
+                    });
+                }
+            });
+        });
+        body.addView(scan);
+        body.addView(results);
+    }
+
+    private void renderDuplicates(LinearLayout results, List<AlbumFiles.Media> group) {
+        var card = activity.card();
+        var keep = group.get(0);
+        card.addView(activity.text(keep.label(activity), 19, MainActivity.INK, true));
+        card.addView(activity.text("Keep in " + keep.album(), 14, MainActivity.MUTED, false));
+        for (int i = 1; i < group.size(); i++) {
+            var copy = group.get(i);
+            Button delete = activity.button("Delete copy from " + copy.album(), MainActivity.TINT, MainActivity.BLUE, () -> {});
+            delete.setOnClickListener(view -> new AlertDialog.Builder(activity).setTitle("Delete Telegram copy?")
+                .setMessage("This permanently removes that copy from “" + copy.album()
+                    + "”. The copy in “" + keep.album() + "” and files on your phone are kept.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Delete copy", (dialog, which) -> {
+                    delete.setEnabled(false);
+                    activity.io.execute(() -> {
+                        try {
+                            files.deleteCopy(copy, keep);
+                            activity.runOnUiThread(() -> card.removeView(delete));
+                            activity.toast("Duplicate copy deleted");
+                        } catch (Exception e) {
+                            activity.runOnUiThread(() -> delete.setEnabled(true));
+                            activity.toast(MainActivity.error(e));
+                        }
+                    });
+                }).show());
+            card.addView(delete);
+        }
+        results.addView(card);
     }
 
     private void open(TdApi.Document document) {

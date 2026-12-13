@@ -18,6 +18,7 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Switch;
@@ -36,6 +37,10 @@ public final class MainActivity extends Activity {
     static final int BLUE = 0xff145fdb;
     static final int TINT = 0xffe8f0ff;
     private static final int PICK_FOLDER = 101;
+    private static final int PICK_MEDIA = 103;
+    private long mediaChat;
+    private long mediaOwner;
+    private String mediaAlbum;
     final ExecutorService io = Executors.newFixedThreadPool(4);
     private Telegram telegram;
     private LinearLayout body;
@@ -50,6 +55,11 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
+        if (saved != null) {
+            mediaChat = saved.getLong("mediaChat");
+            mediaOwner = saved.getLong("mediaOwner");
+            mediaAlbum = saved.getString("mediaAlbum");
+        }
         telegram = Telegram.get(this);
         telegram.stateListener = () -> runOnUiThread(this::stateChanged);
         archive = new Archive(this, telegram);
@@ -59,8 +69,15 @@ public final class MainActivity extends Activity {
         syncProgress.observeForever(workObserver);
     }
 
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putLong("mediaChat", mediaChat);
+        out.putLong("mediaOwner", mediaOwner);
+        out.putString("mediaAlbum", mediaAlbum);
+    }
+
     private final androidx.lifecycle.Observer<List<androidx.work.WorkInfo>> workObserver = jobs -> {
-        if (tab == 0 && telegram != null && telegram.ready()) render();
+        if ((tab == 0 || tab == 1 && archive.canRefresh()) && telegram != null && telegram.ready()) render();
     };
 
     @Override protected void onDestroy() {
@@ -78,7 +95,7 @@ public final class MainActivity extends Activity {
             if (owner == 0) background(() -> {
                 owner = telegram.request(new TdApi.GetMe(), 45).id;
                 try (BackupStore store = new BackupStore(this)) {
-                    if (!store.folders(owner).isEmpty()) {
+                    if (store.folders(owner).stream().anyMatch(BackupStore.Folder::linked)) {
                         SyncWorker.schedule(this, !telegram.settings().getBoolean("paused", false));
                     }
                 }
@@ -112,9 +129,11 @@ public final class MainActivity extends Activity {
             root.requestApplyInsets();
         }
 
-        LinearLayout masthead = column();
-        masthead.setPadding(dp(22), dp(18), dp(22), dp(10));
-        masthead.addView(text("Folder Backup", 27, INK, true));
+        LinearLayout masthead = new LinearLayout(this);
+        masthead.setGravity(Gravity.CENTER_VERTICAL);
+        masthead.setPadding(dp(22), dp(12), dp(18), dp(8));
+        masthead.addView(text("TeleKeep", 27, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
+        if (tab == 0) masthead.addView(iconButton(R.drawable.ic_update, "Check for app update", () -> Updates.check(this)));
         root.addView(masthead);
 
         scroll = new ScrollView(this);
@@ -127,7 +146,7 @@ public final class MainActivity extends Activity {
         LinearLayout navigation = new LinearLayout(this);
         navigation.setBackgroundColor(Color.WHITE);
         navigation.setPadding(dp(8), dp(7), dp(8), dp(7));
-        String[] labels = {"Backup", "Gallery", "Settings"};
+        String[] labels = {"Home", "Gallery", "Duplicates", "Settings"};
         for (int i = 0; i < labels.length; i++) {
             final int index = i;
             Button item = button(labels[i], tab == i ? TINT : Color.WHITE, tab == i ? BLUE : MUTED, () -> {
@@ -135,21 +154,27 @@ public final class MainActivity extends Activity {
                 archive.closeAlbum();
                 render();
             });
+            item.setTextSize(12);
+            item.setSingleLine(true);
+            item.setPadding(dp(3), 0, dp(3), 0);
             navigation.addView(item, new LinearLayout.LayoutParams(0, dp(48), 1));
         }
         root.addView(navigation);
-        if (tab == 2) settings();
+        if (tab == 3) settings();
         else if (!telegram.ready()) signIn();
         else if (owner == 0) body.addView(text("Loading your Telegram account…", 16, MUTED, false));
         else if (tab == 0) backup();
-        else archive.show(body, token, owner);
+        else if (tab == 1) archive.show(body, token, owner);
+        else archive.showDuplicates(body, token, owner);
     }
 
     private void backup() {
         LinearLayout intro = card();
         intro.addView(text("Back up your folders", 23, INK, true));
-        intro.addView(text("Each folder gets its own private Telegram group. Subfolders are included.", 15, MUTED, false));
-        intro.addView(button("Add folder", BLUE, Color.WHITE, this::chooseFolder));
+        intro.addView(text("Back up photos and videos from device folders and all their subfolders.", 15, MUTED, false));
+        intro.addView(button("Add phone folder", BLUE, Color.WHITE, this::chooseFolder));
+        intro.addView(button("Create empty folder", TINT, BLUE, () ->
+            folderName("Create Telegram folder", "", name -> addFolder(null, name, owner))));
         intro.addView(button("Upload all now", TINT, BLUE, () -> {
             requestNotifications();
             SyncWorker.enqueue(this);
@@ -165,11 +190,16 @@ public final class MainActivity extends Activity {
             LinearLayout row = card();
             row.addView(text(folder.name(), 19, INK, true));
             row.addView(text(folder.status(), 14, MUTED, false));
-            row.addView(button("View backup", TINT, BLUE, () -> {
+            row.setContentDescription("Open " + folder.name());
+            row.setOnClickListener(view -> {
                 tab = 1;
                 archive.openAlbum(folder.chat(), folder.name());
                 render();
-            }));
+            });
+            row.setOnLongClickListener(view -> {
+                renameAlbum(folder.owner(), folder.chat(), folder.name());
+                return true;
+            });
             body.addView(row);
         }
     }
@@ -187,7 +217,7 @@ public final class MainActivity extends Activity {
                 SyncWorker.schedule(this, false);
             } else if (owner != 0) {
                 try (BackupStore store = new BackupStore(this)) {
-                    if (!store.folders(owner).isEmpty()) SyncWorker.schedule(this, true);
+                    if (store.folders(owner).stream().anyMatch(BackupStore.Folder::linked)) SyncWorker.schedule(this, true);
                 }
             }
         });
@@ -204,7 +234,6 @@ public final class MainActivity extends Activity {
         LinearLayout update = card();
         update.addView(text("App updates", 22, INK, true));
         update.addView(text("Version " + BuildConfig.VERSION_NAME, 14, MUTED, false));
-        update.addView(button("Update now", BLUE, Color.WHITE, () -> Updates.check(this)));
         body.addView(update);
     }
 
@@ -286,6 +315,10 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == PICK_MEDIA) {
+            receiveMedia(result, data);
+            return;
+        }
         if (request != PICK_FOLDER || result != RESULT_OK || data == null || data.getData() == null
             || adding || !telegram.ready() || owner == 0) return;
         Uri tree = data.getData();
@@ -294,7 +327,7 @@ public final class MainActivity extends Activity {
             String name = Documents.rootName(getContentResolver(), tree);
             long account = owner;
             new AlertDialog.Builder(this).setTitle("Back up " + name + "?")
-                .setMessage("Files in this folder and its subfolders will upload to a private Telegram group under your account.")
+                .setMessage("Photos and videos in this folder and all its subfolders will upload to a private Telegram group under your account.")
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Add folder", (dialog, which) -> addFolder(tree, name, account)).show();
         } catch (Exception e) {
@@ -308,21 +341,18 @@ public final class MainActivity extends Activity {
         io.execute(() -> {
             try (BackupStore store = new BackupStore(this)) {
                 for (BackupStore.Folder folder : store.folders(account)) {
-                    if (folder.uri().equals(tree.toString())) {
+                    if (tree != null && folder.uri().equals(tree.toString())) {
                         toast("This folder is already configured.");
                         return;
                     }
                 }
                 if (telegram.request(new TdApi.GetMe(), 30).id != account) return;
-                String title = BackupStore.GROUP_PREFIX + name;
-                if (title.codePointCount(0, title.length()) > 110) {
-                    title = title.substring(0, title.offsetByCodePoints(0, 110));
-                }
-                TdApi.Chat group = telegram.request(new TdApi.CreateNewSupergroupChat(title, false, false,
+                TdApi.Chat group = telegram.request(new TdApi.CreateNewSupergroupChat(groupTitle(name), false, false,
                     SyncWorker.DESCRIPTION, null, 0, false), 60);
-                store.add(new BackupStore.Folder(tree.toString(), name, group.id, account, "Waiting to upload"));
+                if (tree == null) store.ensureAlbum(account, group.id, name);
+                else store.add(new BackupStore.Folder(tree.toString(), name, group.id, account, "Waiting to upload"));
                 runOnUiThread(() -> {
-                    if (!telegram.settings().getBoolean("paused", false)) {
+                    if (tree != null && !telegram.settings().getBoolean("paused", false)) {
                         requestNotifications();
                         SyncWorker.schedule(this, true);
                     }
@@ -334,6 +364,99 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> adding = false);
             }
         });
+    }
+
+    private static String groupTitle(String name) {
+        String title = BackupStore.GROUP_PREFIX + name;
+        return title.codePointCount(0, title.length()) <= 110
+            ? title : title.substring(0, title.offsetByCodePoints(0, 110));
+    }
+
+    private void folderName(String title, String current, java.util.function.Consumer<String> action) {
+        EditText name = input("Folder name", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        name.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(95)});
+        name.setText(current);
+        name.setSelectAllOnFocus(true);
+        LinearLayout content = column();
+        content.setPadding(dp(24), dp(8), dp(24), 0);
+        content.addView(name);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(title).setView(content)
+            .setNegativeButton("Cancel", null).setPositiveButton("Save", null).create();
+        dialog.setOnShowListener(event -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String value = name.getText().toString().trim();
+            if (value.isEmpty()) {
+                name.setError("Enter a folder name");
+                return;
+            }
+            dialog.dismiss();
+            action.accept(value);
+        }));
+        dialog.show();
+    }
+
+    void renameAlbum(long account, long chat, String name) {
+        folderName("Rename folder", name, updated -> background(() -> {
+            if (telegram.request(new TdApi.GetMe(), 30).id != account) return;
+            SyncWorker.validateGroup(telegram, chat);
+            telegram.request(new TdApi.SetChatTitle(chat, groupTitle(updated)), 30);
+            try (BackupStore store = new BackupStore(this)) {
+                store.ensureAlbum(account, chat, updated);
+                store.rename(account, chat, updated);
+            }
+            runOnUiThread(() -> {
+                archive.renamed(chat, updated);
+                render();
+            });
+        }));
+    }
+
+    void pickMedia(long chat, String album) {
+        mediaChat = chat;
+        mediaOwner = owner;
+        mediaAlbum = album;
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+            .putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "video/*"})
+            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try { startActivityForResult(picker, PICK_MEDIA); }
+        catch (android.content.ActivityNotFoundException e) { toast("No photo or video picker is available."); }
+    }
+
+    private void receiveMedia(int result, Intent data) {
+        if (result != RESULT_OK || data == null || mediaChat == 0 || mediaOwner == 0) return;
+        long chat = mediaChat;
+        long account = mediaOwner;
+        String album = mediaAlbum == null ? "Telegram folder" : mediaAlbum;
+        var picked = new java.util.LinkedHashSet<Uri>();
+        if (data.getData() != null) picked.add(data.getData());
+        if (data.getClipData() != null) {
+            for (int i = 0; i < data.getClipData().getItemCount(); i++) {
+                Uri uri = data.getClipData().getItemAt(i).getUri();
+                if (uri != null) picked.add(uri);
+            }
+        }
+        List<String> granted = new ArrayList<>();
+        synchronized (BackupStore.PICK_LOCK) {
+            for (Uri uri : picked) {
+                try {
+                    getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    granted.add(uri.toString());
+                } catch (SecurityException ignored) { /* Some providers do not grant persistent access. */ }
+            }
+            if (granted.isEmpty()) {
+                toast("Android could not grant access to the selected files.");
+                return;
+            }
+            try (BackupStore store = new BackupStore(this)) {
+                store.ensureAlbum(account, chat, album);
+                store.queue(account, chat, granted);
+            }
+        }
+        requestNotifications();
+        SyncWorker.enqueuePicks(this);
+        toast(granted.size() + " media files queued" +
+            (granted.size() == picked.size() ? "" : ". Some files could not be opened."));
     }
 
     private void requestNotifications() {
@@ -379,6 +502,19 @@ public final class MainActivity extends Activity {
         view.setPadding(0, dp(5), 0, dp(6));
         if (bold) view.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         return view;
+    }
+
+    ImageButton iconButton(int icon, String description, Runnable action) {
+        ImageButton button = new ImageButton(this);
+        button.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+        button.setPadding(dp(12), dp(12), dp(12), dp(12));
+        button.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+        button.setImageResource(icon);
+        button.setBackground(shape(TINT, 14));
+        button.setContentDescription(description);
+        button.setTooltipText(description);
+        button.setOnClickListener(view -> action.run());
+        return button;
     }
 
     Button button(String label, int background, int foreground, Runnable run) {

@@ -4,7 +4,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
-    <application android:theme="@style/AppTheme" android:label="Folder Backup" android:icon="@drawable/ic_backup" android:allowBackup="false">
+    <application android:theme="@style/AppTheme" android:label="TeleKeep" android:icon="@drawable/ic_backup" android:allowBackup="false">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
