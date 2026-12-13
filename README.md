@@ -17,6 +17,9 @@ Android lets you pick accessible folders such as DCIM, Pictures, Movies and Docu
 
 ## Release notes
 
+**v1.2.5** adds a long-press **Download** action for Gallery media. Opening a media item continues to use Telegram's private app storage, while explicit downloads are saved to `Download/TeleKeep`. Existing selection, restore, duplicate and backup metadata behavior is preserved.
+
+
 **v1.2.3** uses WorkManager’s public result API for backup diagnostics. **v1.2.2** adds an icon-only diagnostic toggle in the top bar. Tap once to record TeleKeep and Telegram operation diagnostics, then tap the stop icon to export one redacted text report. Home and Backup Dashboard show phone-folder photo and video totals and confirmed backup counts after a scan. Failed items display their last known reason. Album and search views chronologically use the original capture date when known, label the upload-date fallback, and can read missing dates from older originals on request. New uploads include the known capture date in their Telegram caption. Telegram still assigns the message timestamp when it receives an upload. TeleKeep spaces outgoing uploads and respects Telegram send wait times. Home, navigation and album controls use accessible icons.
 
 **v1.1.0** adds the TeleKeep name and icon, photos-and-videos-only uploads, empty albums, manual additions, album renaming, multi-select moves, a Duplicates tab, and the Home update icon. Existing Telegram groups, phone-folder links, and upload receipts carry over from v1.0.x.

@@ -2,6 +2,7 @@ package com.rinsanak.folderbackup;
 
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.ContentValues;
 import android.graphics.Color;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -381,7 +382,11 @@ final class Archive {
             else toggle(entry);
         });
         tile.setOnLongClickListener(view -> {
-            toggle(entry);
+            new AlertDialog.Builder(activity)
+                .setItems(new String[]{"Select", "Download"}, (dialog, which) -> {
+                    if (which == 0) toggle(entry);
+                    else downloadToPhone(document);
+                }).show();
             return true;
         });
         styleTile(tile, selected.containsKey(entry.id()));
@@ -801,6 +806,32 @@ final class Archive {
                 try { activity.startActivity(view); }
                 catch (android.content.ActivityNotFoundException e) { activity.toast("No app is installed to open this file type."); }
             });
+        });
+    private void downloadToPhone(TdApi.Document document) {
+        activity.toast("Downloading " + document.fileName);
+        activity.background(() -> {
+            try {
+                TdApi.File file = telegram.request(new TdApi.DownloadFile(document.document.id, 32, 0, 0, true), 900);
+                if (!file.local.isDownloadingCompleted) throw new IOException("Download did not finish.");
+                ContentValues values = new ContentValues();
+                values.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, document.fileName);
+                values.put(android.provider.MediaStore.Downloads.MIME_TYPE,
+                    document.mimeType == null ? "application/octet-stream" : document.mimeType);
+                values.put(android.provider.MediaStore.Downloads.RELATIVE_PATH, "Download/TeleKeep");
+                Uri target = activity.getContentResolver().insert(
+                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (target == null) throw new IOException("Could not create phone download.");
+                try (java.io.InputStream input = new java.io.FileInputStream(file.local.path);
+                     java.io.OutputStream output = activity.getContentResolver().openOutputStream(target)) {
+                    if (output == null) throw new IOException("Could not open phone download.");
+                    byte[] buffer = new byte[8192];
+                    int read;
+                    while ((read = input.read(buffer)) >= 0) output.write(buffer, 0, read);
+                }
+                activity.toast("Saved to Download/TeleKeep");
+            } catch (Exception e) {
+                activity.toast("Download failed: " + MainActivity.error(e));
+            }
         });
     }
 }
