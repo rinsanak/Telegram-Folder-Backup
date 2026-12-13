@@ -249,9 +249,11 @@ public final class SyncWorker extends Worker {
                             DebugLog.event(context, DebugLog.Event.FOLDER_SCAN_STARTED);
                             validateGroup(telegram, folder.chat());
                             store.status(folder.chat(), "Scanning");
-                            int count = retryOnly
-                                ? retryFiles(telegram, store, folder, index, run, targets, deadline)
-                                : syncFolder(telegram, store, folder, index, run, deadline);
+                            // A retry must not depend only on the old failure rows.  Those rows can be
+                            // stale (or absent after a refresh), while the folder still has unuploaded
+                            // media.  Re-scan the folder and let the normal receipt/marker checks skip
+                            // already uploaded files.
+                            int count = syncFolder(telegram, store, folder, index, run, deadline);
                             store.status(folder.chat(), count == 0 ? "Scan complete" : "Uploaded " + count + " new files");
                             DebugLog.event(context, DebugLog.Event.FOLDER_SCAN_FINISHED, count);
                         } catch (InterruptedException e) {

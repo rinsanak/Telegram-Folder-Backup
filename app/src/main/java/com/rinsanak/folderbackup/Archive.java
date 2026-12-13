@@ -12,6 +12,7 @@ import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.CheckBox;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -41,6 +42,9 @@ final class Archive {
     private boolean showingTrash;
     private final LinkedHashMap<Long, AlbumFiles.Media> selected = new LinkedHashMap<>();
     private final LinkedHashMap<Long, LinearLayout> tiles = new LinkedHashMap<>();
+    private final LinkedHashMap<Long, AlbumFiles.Media> duplicateSelected = new LinkedHashMap<>();
+    private final LinkedHashMap<Long, AlbumFiles.Media> duplicateKeep = new LinkedHashMap<>();
+    private final ArrayList<CheckBox> duplicateChecks = new ArrayList<>();
     private boolean changing;
     private long chatId;
     private String title;
@@ -707,6 +711,9 @@ final class Archive {
         body.addView(header);
         body.addView(activity.text("Find Telegram copies with exactly the same file contents.", 15, MainActivity.MUTED, false));
         var results = activity.column();
+        duplicateSelected.clear();
+        duplicateKeep.clear();
+        duplicateChecks.clear();
         var scan = activity.iconButton(R.drawable.ic_archive_search, "Scan for duplicates", () -> {});
         scan.setOnClickListener(view -> {
             scan.setEnabled(false);
@@ -719,6 +726,9 @@ final class Archive {
                     activity.runOnUiThread(() -> {
                         if (!activity.visible(token)) return;
                         scan.setEnabled(true);
+                        duplicateSelected.clear();
+                        duplicateKeep.clear();
+                        duplicateChecks.clear();
                         status.setText(duplicates.isEmpty() ? "No duplicates found." : "");
                         for (var group : duplicates) renderDuplicates(results, group, owner);
                     });
@@ -732,6 +742,29 @@ final class Archive {
             });
         });
         body.addView(scan);
+        LinearLayout duplicateActions = activity.toolbar();
+        var selectAll = activity.button("Select all", MainActivity.TINT, MainActivity.BLUE, () -> {});
+        var moveSelected = activity.button("Move selected", MainActivity.TINT, MainActivity.BLUE, () -> {});
+        selectAll.setOnClickListener(view -> {
+            boolean all = !duplicateChecks.isEmpty() && duplicateChecks.stream().allMatch(CheckBox::isChecked);
+            for (CheckBox check : duplicateChecks) check.setChecked(!all);
+        });
+        moveSelected.setOnClickListener(view -> {
+            if (duplicateSelected.isEmpty()) { activity.toast("Select duplicate copies first"); return; }
+            moveSelected.setEnabled(false);
+            activity.io.execute(() -> {
+                int moved = 0;
+                for (var entry : new ArrayList<>(duplicateSelected.entrySet())) {
+                    try { files.deleteCopy(entry.getValue(), duplicateKeep.get(entry.getKey()), owner); moved++; }
+                    catch (Exception ignored) { }
+                }
+                int total = moved;
+                activity.runOnUiThread(() -> { moveSelected.setEnabled(true); activity.toast("Moved " + total + " duplicate(s) to Cloud Trash"); activity.redraw(); });
+            });
+        });
+        duplicateActions.addView(selectAll, new LinearLayout.LayoutParams(0, -2, 1));
+        duplicateActions.addView(moveSelected, new LinearLayout.LayoutParams(0, -2, 1));
+        body.addView(duplicateActions);
         body.addView(results);
         photoStacks.addTo(body, token, owner, () -> albums(owner), this::open);
     }
@@ -744,7 +777,15 @@ final class Archive {
         for (int i = 1; i < group.size(); i++) {
             var copy = group.get(i);
             LinearLayout row = toolbar();
-            row.addView(activity.text("Copy in " + copy.album(), 14, MainActivity.INK, false),
+            var check = new CheckBox(activity);
+            check.setText("Copy in " + copy.album());
+            check.setTextColor(MainActivity.INK);
+            check.setOnCheckedChangeListener((button, checked) -> {
+                if (checked) { duplicateSelected.put(copy.id(), copy); duplicateKeep.put(copy.id(), keep); }
+                else { duplicateSelected.remove(copy.id()); duplicateKeep.remove(copy.id()); }
+            });
+            duplicateChecks.add(check);
+            row.addView(check,
                 new LinearLayout.LayoutParams(0, -2, 1));
             var delete = archiveAction(row, R.drawable.ic_archive_trash, "Move copy from " + copy.album() + " to Cloud Trash", () -> {});
             delete.setOnClickListener(view -> new AlertDialog.Builder(activity).setTitle("Move duplicate to Cloud Trash?")
