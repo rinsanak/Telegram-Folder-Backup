@@ -17,6 +17,10 @@ Android lets you pick accessible folders such as DCIM, Pictures, Movies and Docu
 
 ## Release notes
 
+**v1.3.3** skips hidden files and subfolders, previews pending duplicate choices, and protects one copy per exact-duplicate group during batch moves to Cloud Trash. Long-press a folder for verification, recovery actions, and removal from Home. Removing a folder preserves phone files and Telegram media.
+
+For a secondary backup, create a dedicated private supergroup per album from your second Telegram account and invite the main account with permission to send files. Keep membership limited to your accounts and turn off auto-delete. Link the invite in TeleKeep under **Secondary backup**. TeleKeep reuses the existing Telegram document, records confirmed copies, and leaves unsuccessful copies pending. Use **Restore from secondary group** in Settings to rebuild an album. On Android 12 or later, **Free up phone storage** rechecks both Telegram copies and the local file before asking Android to move selected originals to Trash.
+
 **v1.2.5** adds a long-press **Download** action for Gallery media. Opening a media item continues to use Telegram's private app storage, while explicit downloads are saved to `Download/TeleKeep`. Existing selection, restore, duplicate and backup metadata behavior is preserved.
 
 

@@ -307,14 +307,20 @@ public final class MainActivity extends Activity {
             int failed = failures.getOrDefault(folder.chat(), 0);
             description.addView(text(failed > 0 ? failed + " failed" : folder.status(),
                 13, failed > 0 ? 0xffa42839 : MUTED, false));
+            long mirror = SecondaryBackup.target(this, owner, folder.chat());
+            if (mirror != 0) description.addView(text(SecondaryBackup.status(this, owner, folder.chat()),
+                13, MUTED, false));
             var enabled = new android.widget.Switch(this);
             enabled.setChecked(folderEnabled(folder.chat()));
             enabled.setContentDescription((enabled.isChecked() ? "Disable " : "Enable ") + folder.name());
             enabled.setOnCheckedChangeListener((button, checked) -> {
                 telegram.settings().edit().putBoolean(folderPreference(folder.chat()), checked).apply();
                 button.setContentDescription((checked ? "Disable " : "Enable ") + folder.name());
-                SyncWorker.stop(this);
-                if (checked && !telegram.settings().getBoolean("paused", false)) SyncWorker.schedule(this, true);
+                if (!checked) SyncWorker.cancelFolder(this, folder.chat());
+                else {
+                    SyncWorker.enqueueFolder(this, folder.chat(), false);
+                    if (!telegram.settings().getBoolean("paused", false)) SyncWorker.schedule(this, true);
+                }
                 toast(checked ? "Folder backup enabled" : "Folder backup disabled");
             });
             line.addView(enabled, new LinearLayout.LayoutParams(-2, -2));
@@ -335,6 +341,10 @@ public final class MainActivity extends Activity {
                 render();
             });
             row.setOnLongClickListener(view -> {
+                showFolderOptions(folder, failed);
+                return true;
+            });
+            description.getChildAt(0).setOnLongClickListener(view -> {
                 showFolderOptions(folder, failed);
                 return true;
             });
@@ -359,7 +369,126 @@ public final class MainActivity extends Activity {
         }
         labels.add("Choose phone folder");
         actions.add(() -> pickFolderForAlbum(folder.chat(), folder.owner(), folder.name()));
+        if (folder.linked()) {
+            labels.add("Verify backup");
+            actions.add(() -> verifyFolder(folder));
+        }
+        labels.add("Free up phone storage");
+        actions.add(() -> recovery.chooseCleanup(folder.owner(), folder.chat(), folder.name()));
+        labels.add("Secondary backup");
+        actions.add(() -> secondarySetup(folder));
+        labels.add("Delete folder");
+        actions.add(() -> new AlertDialog.Builder(this).setTitle("Remove this folder from TeleKeep?")
+            .setMessage("Phone files and Telegram uploads will remain available.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Remove from Home", (d, w) -> {
+                telegram.settings().edit().putBoolean(folderPreference(folder.chat()), false).apply();
+                SyncWorker.cancelFolder(this, folder.chat());
+                try (BackupStore store = new BackupStore(this)) { store.unlink(folder.owner(), folder.chat()); }
+                render();
+            }).show());
         dialog.setItems(labels.toArray(new String[0]), (ignored, choice) -> actions.get(choice).run()).show();
+    }
+
+    private void verifyFolder(BackupStore.Folder folder) {
+        toast("Checking Telegram backup…");
+        background(() -> {
+            String report = BackupReview.verify(this, telegram, folder);
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed()) new AlertDialog.Builder(this).setTitle(folder.name())
+                    .setMessage(report).setPositiveButton("Done", null).show();
+            });
+        });
+    }
+
+    private void secondarySetup(BackupStore.Folder folder) {
+        String state = SecondaryBackup.target(this, folder.owner(), folder.chat()) == 0 ?
+            "Secondary backup is not linked" : SecondaryBackup.status(this, folder.owner(), folder.chat());
+        new AlertDialog.Builder(this).setTitle(folder.name()).setMessage(state)
+            .setNegativeButton("Close", null)
+            .setNeutralButton("Sync now", (dialog, which) -> {
+                SyncWorker.enqueueFolder(this, folder.chat(), false);
+                toast("Backup queued");
+            })
+            .setPositiveButton("Link group", (dialog, which) -> inviteDialog("Link secondary group", invite -> {
+                var target = SecondaryBackup.join(telegram, invite);
+                SecondaryBackup.link(this, telegram, folder.owner(), folder.chat(), target.id);
+                SyncWorker.enqueueFolder(this, folder.chat(), false);
+                toast("Secondary backup queued");
+                runOnUiThread(this::render);
+            })).show();
+    }
+
+    private interface InviteAction { void run(String invite) throws Exception; }
+
+    private void inviteDialog(String title, InviteAction action) {
+        EditText input = input("Private Telegram invite link", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        new AlertDialog.Builder(this).setTitle(title)
+            .setMessage("Use a dedicated private supergroup owned by your second account. Allow the main account to send files and turn off auto-delete.")
+            .setView(input).setNegativeButton("Cancel", null)
+            .setPositiveButton("Continue", (dialog, which) -> background(() -> action.run(input.getText().toString().trim())))
+            .show();
+    }
+
+    private void secondaryRestore() {
+        long account = owner;
+        inviteDialog("Restore from secondary group", invite -> {
+            var source = SecondaryBackup.join(telegram, invite);
+            SecondaryBackup.validate(telegram, source.id, true);
+            var albums = archive.albums(account);
+            var ids = new ArrayList<>(albums.keySet());
+            var names = new ArrayList<>(albums.values());
+            names.add("Create a replacement album");
+            runOnUiThread(() -> {
+                if (isDestroyed() || isFinishing()) return;
+                new AlertDialog.Builder(this).setTitle("Restore into a private TeleKeep album")
+                    .setItems(names.toArray(new String[0]), (dialog, position) -> {
+                        if (position < ids.size()) {
+                            restoreSecondary(account, source.id, ids.get(position), names.get(position));
+                        } else folderName("Replacement album name", source.title,
+                            name -> restoreSecondary(account, source.id, 0, name));
+                    }).setNegativeButton("Cancel", null).show();
+            });
+        });
+    }
+
+    private void restoreSecondary(long account, long source, long destination, String name) {
+        toast("Restoring Telegram copies…");
+        background(() -> {
+            if (telegram.request(new TdApi.GetMe(), 30).id != account) return;
+            long target = destination;
+            if (target == 0) {
+                var created = telegram.request(new TdApi.CreateNewSupergroupChat(groupTitle(name), false, false,
+                    SyncWorker.DESCRIPTION, null, 0, false), 60);
+                target = created.id;
+                try (BackupStore store = new BackupStore(this)) { store.ensureAlbum(account, target, name); }
+            }
+            int restored = SecondaryBackup.recover(this, telegram, account, source, target);
+            toast("Restored " + restored + " files to " + name);
+            runOnUiThread(this::render);
+        });
+    }
+
+    void failureActions(LinearLayout card, BackupStore.Folder folder, Dashboard.Failure failure) {
+        card.addView(button("Retry", TINT, BLUE, () -> {
+            if (failure.pick()) SyncWorker.retryPending(this);
+            else SyncWorker.enqueueFolderRetry(this, folder.chat());
+            toast("Retry queued");
+        }));
+        if (folder.linked()) {
+            card.addView(button("Reconnect folder", TINT, BLUE,
+                () -> pickFolderForAlbum(folder.chat(), folder.owner(), folder.name())));
+        }
+        card.addView(button("Locate file", TINT, BLUE, () -> {
+            Intent open = new Intent(Intent.ACTION_VIEW, Uri.parse(failure.uri())).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            try {
+                if (!"content".equals(open.getData().getScheme())) throw new IllegalArgumentException();
+                startActivity(open);
+            } catch (Exception e) {
+                new AlertDialog.Builder(this).setTitle("Last known location").setMessage(failure.path())
+                    .setPositiveButton("Done", null).show();
+            }
+        }));
     }
 
     private void openDashboard() {
@@ -393,16 +522,62 @@ public final class MainActivity extends Activity {
         for (BackupStore.CopyChoice choice : choices) {
             String target = folders.stream().filter(f -> f.chat() == choice.chat())
                 .map(BackupStore.Folder::name).findFirst().orElse("selected album");
-            String file = Uri.parse(choice.uri()).getLastPathSegment();
-            section.addView(button(file == null ? target : file, TINT, BLUE, () -> {
-                new AlertDialog.Builder(this).setTitle("Matching file in " + choice.existing())
-                    .setMessage("Upload another copy to “" + target + "”?")
-                    .setNeutralButton("Later", null)
-                    .setNegativeButton("Keep existing only", (d, w) -> chooseCopy(choice, false))
-                    .setPositiveButton("Upload here", (d, w) -> chooseCopy(choice, true)).show();
-            }));
+            LinearLayout row = column();
+            row.addView(mediaPreview(Uri.parse(choice.uri()), null, "New copy"));
+            row.addView(button("Review matching media", TINT, BLUE, () -> reviewCopy(choice, target, folders)));
+            section.addView(row);
         }
         body.addView(section);
+    }
+
+    private LinearLayout mediaPreview(Uri uri, TdApi.Document document, String label) {
+        LinearLayout tile = column();
+        var image = new android.widget.ImageView(this);
+        image.setImageResource(R.drawable.ic_archive_preview);
+        image.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+        image.setContentDescription(label);
+        tile.addView(image, new LinearLayout.LayoutParams(dp(112), dp(82)));
+        tile.addView(text(label, 13, MUTED, false));
+        io.execute(() -> {
+            try {
+                android.graphics.Bitmap bitmap;
+                if (uri != null) {
+                    if (android.os.Build.VERSION.SDK_INT < 29 || !"content".equals(uri.getScheme())) return;
+                    bitmap = getContentResolver().loadThumbnail(uri, new android.util.Size(240, 180), null);
+                } else {
+                    if (document == null || document.thumbnail == null) return;
+                    var file = telegram.request(new TdApi.DownloadFile(document.thumbnail.file.id, 1, 0, 0, true), 20);
+                    if (!file.local.isDownloadingCompleted) return;
+                    bitmap = android.graphics.BitmapFactory.decodeFile(file.local.path);
+                }
+                if (bitmap != null) runOnUiThread(() -> image.setImageBitmap(bitmap));
+            } catch (Exception ignored) { }
+        });
+        return tile;
+    }
+
+    private void reviewCopy(BackupStore.CopyChoice choice, String target, List<BackupStore.Folder> folders) {
+        long account = owner;
+        background(() -> {
+            var uri = Uri.parse(choice.uri());
+            String digest = BackupReview.digest(this, uri);
+            var matches = BackupReview.matches(telegram, account, choice.chat(), folders, digest);
+            String mime = getContentResolver().getType(uri);
+            String kind = mime != null && mime.startsWith("video/") ? "videos" : "photos";
+            runOnUiThread(() -> {
+                if (isDestroyed() || isFinishing() || account != owner) return;
+                var previews = column();
+                previews.addView(mediaPreview(uri, null, "For “" + target + "”"));
+                for (var match : matches) previews.addView(mediaPreview(null, match.document(), match.album()));
+                var scroll = new android.widget.ScrollView(this);
+                scroll.addView(previews);
+                new AlertDialog.Builder(this).setTitle(matches.isEmpty() ? "Review pending copy"
+                        : (matches.size() + 1) + " matching " + kind)
+                    .setView(scroll).setNeutralButton("Later", null)
+                    .setNegativeButton("Keep existing only", (d, w) -> chooseCopy(choice, false))
+                    .setPositiveButton("Upload here", (d, w) -> chooseCopy(choice, true)).show();
+            });
+        });
     }
 
     private void chooseCopy(BackupStore.CopyChoice choice, boolean upload) {
@@ -422,10 +597,16 @@ public final class MainActivity extends Activity {
                     toast("No existing TeleKeep albums found on this Telegram account.");
                     return;
                 }
-                new AlertDialog.Builder(this).setTitle("Select existing Telegram album")
+                new AlertDialog.Builder(this).setTitle("Restore or reconnect Telegram albums")
                     .setItems(albums.values().toArray(new String[0]), (dialog, index) -> {
                         long chat = ids.get(index);
-                        pickFolderForAlbum(chat, account, albums.get(chat));
+                        String album = albums.get(chat);
+                        new AlertDialog.Builder(this).setTitle(album)
+                            .setItems(new String[]{"Open album", "Link phone folder", "Restore files to phone"}, (d, action) -> {
+                                if (action == 0) { tab = 1; archive.openAlbum(chat, album); render(); }
+                                else if (action == 1) pickFolderForAlbum(chat, account, album);
+                                else recovery.chooseRestore(account, chat, album, java.util.Collections.emptyList());
+                            }).show();
                     }).setNegativeButton("Cancel", null).show();
             });
         });
@@ -460,6 +641,7 @@ public final class MainActivity extends Activity {
                     }
                     store.link(account, chat, album, tree.toString());
                 }
+                telegram.settings().edit().putBoolean(folderPreference(chat), true).apply();
                 if (!telegram.settings().getBoolean("paused", false)) SyncWorker.schedule(this, true);
                 if (Dashboard.failures(this, account).stream().anyMatch(failure -> failure.chat() == chat)) {
                     SyncWorker.enqueueFolderRetry(this, chat);
@@ -539,6 +721,16 @@ public final class MainActivity extends Activity {
                     SyncWorker.stop(this);
                     telegram.logOut();
                 }).show()));
+        if (owner != 0) {
+            card.addView(button("Secondary backup", TINT, BLUE, () -> {
+                List<BackupStore.Folder> folders;
+                try (BackupStore store = new BackupStore(this)) { folders = store.folders(owner); }
+                new AlertDialog.Builder(this).setTitle("Choose a TeleKeep album")
+                    .setItems(folders.stream().map(BackupStore.Folder::name).toArray(String[]::new),
+                        (dialog, position) -> secondarySetup(folders.get(position))).show();
+            }));
+            card.addView(button("Restore from secondary group", TINT, BLUE, this::secondaryRestore));
+        }
         body.addView(card);
         LinearLayout update = card();
         update.addView(text("App updates", 22, INK, true));

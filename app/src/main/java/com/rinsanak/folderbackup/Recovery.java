@@ -94,8 +94,7 @@ final class Recovery {
     }
 
     boolean canCleanup(long owner, long chat) {
-        return Build.VERSION.SDK_INT >= 31 && activity.getSharedPreferences(RESTORE_PREFS, Context.MODE_PRIVATE)
-            .getBoolean(owner + "/" + chat, false);
+        return Build.VERSION.SDK_INT >= 31 && SecondaryBackup.target(activity, owner, chat) != 0;
     }
 
     void chooseCleanup(long owner, long chat, String album) {
@@ -105,7 +104,7 @@ final class Recovery {
             return;
         }
         if (!canCleanup(owner, chat)) {
-            activity.toast("Restore at least one file from this album before freeing up phone space.");
+            activity.toast("Link a secondary group before freeing up phone space.");
             return;
         }
         choose(new Scope(owner, chat, album), PICK_ORIGINALS,
@@ -451,7 +450,7 @@ final class Recovery {
     }
 
     private void verifyCleanup(Job job, Scope scope, Set<Uri> selected) throws Exception {
-        if (!canCleanup(scope.owner(), scope.chat())) throw new IOException("Restore a file from this album first.");
+        if (!canCleanup(scope.owner(), scope.chat())) throw new IOException("Link a secondary group first.");
         confirmConnection();
         confirmAccount(scope);
         SyncWorker.validateGroup(telegram, scope.chat());
@@ -484,12 +483,18 @@ final class Recovery {
             hashes.computeIfAbsent(original.digest(), ignored -> new ArrayList<>()).add(original);
         }
         Map<String, Match> matched = findVerified(job, scope, hashes);
+        var secondary = secondaryCopies(scope);
         Map<Original, Match> reviewed = new LinkedHashMap<>();
         for (Original original : originals.values()) {
             Match match = matched.get(original.digest());
-            if (match != null) reviewed.put(original, match);
+            if (match != null) {
+                var live = current(scope, match.message(), match.marker());
+                if (live != null && SecondaryBackup.hasCopy(secondary.get(live.marker()), live, scope.chat())) {
+                    reviewed.put(original, match);
+                }
+            }
         }
-        if (reviewed.isEmpty()) throw new IOException("No selected phone files matched a verified Telegram original.");
+        if (reviewed.isEmpty()) throw new IOException("No selected files were confirmed in both Telegram groups.");
         activity.runOnUiThread(() -> {
             if (!job.canceled && !activity.isDestroyed() && !activity.isFinishing()) {
                 review(scope, reviewed, selected.size() - reviewed.size());
@@ -527,6 +532,7 @@ final class Recovery {
         confirmConnection();
         confirmAccount(scope);
         SyncWorker.validateGroup(telegram, scope.chat());
+        var secondary = secondaryCopies(scope);
 
         List<Uri> verified = new ArrayList<>();
         Map<Match, Boolean> current = new LinkedHashMap<>();
@@ -539,6 +545,7 @@ final class Recovery {
                 AlbumFiles.Media live = current(scope, match.message(), match.marker());
                 confirmed = live != null && match.file() == live.document().document.id
                     && hasRemoteCopy(live.document().document)
+                    && SecondaryBackup.hasCopy(secondary.get(live.marker()), live, scope.chat())
                     && (live.digest() == null || original.digest().equals(live.digest()));
                 current.put(match, confirmed);
             }
@@ -568,6 +575,13 @@ final class Recovery {
                 activity.toast("Android could not open the Trash confirmation.");
             }
         });
+    }
+
+    private java.util.Map<String, TdApi.Message> secondaryCopies(Scope scope) throws Exception {
+        long group = SecondaryBackup.target(activity, scope.owner(), scope.chat());
+        if (group == 0) throw new IOException("Link a secondary group first.");
+        SecondaryBackup.validate(telegram, group, false);
+        return SecondaryBackup.index(BackupReview.messages(telegram, group, scope.owner()));
     }
 
     private Map<String, Match> findVerified(Job job, Scope scope, Map<String, List<Original>> hashes) throws Exception {

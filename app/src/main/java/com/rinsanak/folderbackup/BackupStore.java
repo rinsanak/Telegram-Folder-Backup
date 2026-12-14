@@ -176,6 +176,24 @@ final class BackupStore extends SQLiteOpenHelper {
             new Object[]{name, owner, chat});
     }
 
+    boolean configured(long owner, long chat) {
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT 1 FROM folder WHERE owner=? AND chat=?",
+                new String[]{Long.toString(owner), Long.toString(chat)})) {
+            return c.moveToFirst();
+        }
+    }
+
+    void unlink(long owner, long chat) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            for (String table : new String[]{"folder", "media_pick", "copy_choice", "linked_media", "linked_scan"}) {
+                db.delete(table, "owner=? AND chat=?", new String[]{Long.toString(owner), Long.toString(chat)});
+            }
+            db.setTransactionSuccessful();
+        } finally { db.endTransaction(); }
+    }
+
     void queue(long owner, long chat, List<String> uris) {
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();

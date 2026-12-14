@@ -42,8 +42,8 @@ final class Archive {
     private boolean showingTrash;
     private final LinkedHashMap<Long, AlbumFiles.Media> selected = new LinkedHashMap<>();
     private final LinkedHashMap<Long, LinearLayout> tiles = new LinkedHashMap<>();
-    private final LinkedHashMap<Long, AlbumFiles.Media> duplicateSelected = new LinkedHashMap<>();
-    private final LinkedHashMap<Long, AlbumFiles.Media> duplicateKeep = new LinkedHashMap<>();
+    private record DuplicateSelection(AlbumFiles.Media copy, AlbumFiles.Media keep) {}
+    private final LinkedHashMap<CheckBox, DuplicateSelection> duplicateRows = new LinkedHashMap<>();
     private final ArrayList<CheckBox> duplicateChecks = new ArrayList<>();
     private boolean changing;
     private long chatId;
@@ -711,13 +711,14 @@ final class Archive {
         body.addView(header);
         body.addView(activity.text("Find Telegram copies with exactly the same file contents.", 15, MainActivity.MUTED, false));
         var results = activity.column();
-        duplicateSelected.clear();
-        duplicateKeep.clear();
+        duplicateRows.clear();
         duplicateChecks.clear();
         var scan = activity.iconButton(R.drawable.ic_archive_search, "Scan for duplicates", () -> {});
         scan.setOnClickListener(view -> {
             scan.setEnabled(false);
             results.removeAllViews();
+            duplicateRows.clear();
+            duplicateChecks.clear();
             var status = activity.text("Checking uploaded files…", 15, MainActivity.MUTED, false);
             results.addView(status);
             activity.io.execute(() -> {
@@ -726,8 +727,6 @@ final class Archive {
                     activity.runOnUiThread(() -> {
                         if (!activity.visible(token)) return;
                         scan.setEnabled(true);
-                        duplicateSelected.clear();
-                        duplicateKeep.clear();
                         duplicateChecks.clear();
                         status.setText(duplicates.isEmpty() ? "No duplicates found." : "");
                         for (var group : duplicates) renderDuplicates(results, group, owner);
@@ -744,79 +743,99 @@ final class Archive {
         body.addView(scan);
         LinearLayout duplicateActions = toolbar();
         var selectAll = activity.button("Select all", MainActivity.TINT, MainActivity.BLUE, () -> {});
-        var moveSelected = activity.button("Move selected", MainActivity.TINT, MainActivity.BLUE, () -> {});
-        selectAll.setOnClickListener(view -> {
-            boolean all = !duplicateChecks.isEmpty() && duplicateChecks.stream().allMatch(CheckBox::isChecked);
-            for (CheckBox check : duplicateChecks) check.setChecked(!all);
-        });
+        var deselect = activity.button("Deselect all", MainActivity.TINT, MainActivity.BLUE, () -> {});
+        var moveSelected = activity.button("Move to Cloud Trash", MainActivity.TINT, MainActivity.BLUE, () -> {});
+        selectAll.setOnClickListener(view -> duplicateChecks.forEach(check -> check.setChecked(true)));
+        deselect.setOnClickListener(view -> duplicateChecks.forEach(check -> check.setChecked(false)));
         moveSelected.setOnClickListener(view -> {
-            if (duplicateSelected.isEmpty()) { activity.toast("Select duplicate copies first"); return; }
-            moveSelected.setEnabled(false);
-            activity.io.execute(() -> {
-                int moved = 0;
-                for (var entry : new ArrayList<>(duplicateSelected.entrySet())) {
-                    try { files.deleteCopy(entry.getValue(), duplicateKeep.get(entry.getKey()), owner); moved++; }
-                    catch (Exception ignored) { }
-                }
-                int total = moved;
-                activity.runOnUiThread(() -> { moveSelected.setEnabled(true); activity.toast("Moved " + total + " duplicate(s) to Cloud Trash"); activity.redraw(); });
-            });
+            var selected = new LinkedHashMap<CheckBox, DuplicateSelection>();
+            duplicateRows.forEach((check, item) -> { if (check.isChecked()) selected.put(check, item); });
+            if (selected.isEmpty()) { activity.toast("Select duplicate copies first"); return; }
+            trashDuplicates(selected, owner);
         });
         duplicateActions.addView(selectAll, new LinearLayout.LayoutParams(0, -2, 1));
-        duplicateActions.addView(moveSelected, new LinearLayout.LayoutParams(0, -2, 1));
+        duplicateActions.addView(deselect, new LinearLayout.LayoutParams(0, -2, 1));
         body.addView(duplicateActions);
+        body.addView(moveSelected);
         body.addView(results);
         photoStacks.addTo(body, token, owner, () -> albums(owner), this::open);
     }
 
     private void renderDuplicates(LinearLayout results, List<AlbumFiles.Media> group, long owner) {
         var card = activity.card();
-        var keep = group.get(0);
+        var keep = group.stream().sorted(java.util.Comparator.comparingLong(AlbumFiles.Media::size).reversed()
+            .thenComparingLong(AlbumFiles.Media::chat).thenComparingLong(AlbumFiles.Media::id)).findFirst().orElseThrow();
         card.addView(activity.text(keep.label(activity), 19, MainActivity.INK, true));
         card.addView(activity.text("Keep in " + keep.album(), 14, MainActivity.MUTED, false));
-        for (int i = 1; i < group.size(); i++) {
-            var copy = group.get(i);
+        for (var copy : group) {
+            if (copy == keep) continue;
             LinearLayout row = toolbar();
             var check = new CheckBox(activity);
-            check.setText("Copy in " + copy.album());
+            check.setText(copy.label(activity) + " in " + copy.album());
             check.setTextColor(MainActivity.INK);
-            check.setOnCheckedChangeListener((button, checked) -> {
-                if (checked) { duplicateSelected.put(copy.id(), copy); duplicateKeep.put(copy.id(), keep); }
-                else { duplicateSelected.remove(copy.id()); duplicateKeep.remove(copy.id()); }
-            });
+            var item = new DuplicateSelection(copy, keep);
+            duplicateRows.put(check, item);
             duplicateChecks.add(check);
             row.addView(check,
                 new LinearLayout.LayoutParams(0, -2, 1));
             var delete = archiveAction(row, R.drawable.ic_archive_trash, "Move copy from " + copy.album() + " to Cloud Trash", () -> {});
-            delete.setOnClickListener(view -> new AlertDialog.Builder(activity).setTitle("Move duplicate to Cloud Trash?")
-                .setMessage("Move that copy from “" + copy.album() + "” to Cloud Trash. The copy in “"
-                    + keep.album() + "” and phone files stay in place.")
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Move duplicate", (dialog, which) -> {
-                    delete.setEnabled(false);
-                    activity.io.execute(() -> {
-                        try {
-                            var entry = files.deleteCopy(copy, keep, owner);
-                            activity.runOnUiThread(() -> {
-                                card.removeView(row);
-                                if (activity.isDestroyed() || activity.isFinishing()) return;
-                                new AlertDialog.Builder(activity).setTitle("Duplicate moved to Cloud Trash")
-                                    .setNegativeButton("Done", null)
-                                    .setPositiveButton("Undo", (d, w) -> activity.background(() -> {
-                                        files.restore(entry, owner);
-                                        activity.toast("Duplicate restored");
-                                        activity.runOnUiThread(activity::redraw);
-                                    })).show();
-                            });
-                        } catch (Exception e) {
-                            activity.runOnUiThread(() -> delete.setEnabled(true));
-                            activity.toast(MainActivity.error(e));
-                        }
-                    });
-                }).show());
+            delete.setOnClickListener(view -> trashDuplicates(java.util.Collections.singletonMap(check, item), owner));
             card.addView(row);
         }
         results.addView(card);
+    }
+
+    private boolean duplicateMoveRunning;
+
+    private void trashDuplicates(java.util.Map<CheckBox, DuplicateSelection> selection, long owner) {
+        if (duplicateMoveRunning) { activity.toast("A duplicate move is already running"); return; }
+        new AlertDialog.Builder(activity).setTitle("Move " + selection.size() + " copies to Cloud Trash?")
+            .setMessage("One copy in each group will stay in its album.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Move to Cloud Trash", (dialog, which) -> {
+                if (duplicateMoveRunning) return;
+                duplicateMoveRunning = true;
+                activity.io.execute(() -> {
+                    var moved = new LinkedHashMap<CheckBox, AlbumFiles.TrashEntry>();
+                    String lastError = null;
+                    for (var item : selection.entrySet()) {
+                        try {
+                            var copy = item.getValue();
+                            moved.put(item.getKey(), files.deleteCopy(copy.copy(), copy.keep(), owner));
+                        } catch (Exception error) {
+                            lastError = MainActivity.error(error);
+                            if (TransferLimits.isRateLimited(error) || error instanceof InterruptedException) break;
+                        }
+                    }
+                    String error = lastError;
+                    activity.runOnUiThread(() -> {
+                        duplicateMoveRunning = false;
+                        if (activity.isFinishing() || activity.isDestroyed()) return;
+                        for (CheckBox check : moved.keySet()) {
+                            duplicateChecks.remove(check);
+                            duplicateRows.remove(check);
+                            if (check.getParent() instanceof View row && row.getParent() instanceof LinearLayout card) {
+                                card.removeView(row);
+                            }
+                        }
+                        var result = new AlertDialog.Builder(activity).setTitle("Moved " + moved.size() + " copies")
+                            .setMessage(error == null ? "Copies are in Cloud Trash."
+                                : (selection.size() - moved.size()) + " not moved. " + error)
+                            .setNegativeButton("Done", null);
+                        if (!moved.isEmpty()) result.setPositiveButton("Undo", (d, w) -> activity.background(() -> {
+                            int restored = 0;
+                            String issue = null;
+                            for (var entry : moved.values()) {
+                                try { files.restore(entry, owner); restored++; }
+                                catch (Exception e) { issue = MainActivity.error(e); }
+                            }
+                            activity.toast("Restored " + restored + " copies" + (issue == null ? "" : " · " + issue));
+                            activity.runOnUiThread(activity::redraw);
+                        }));
+                        result.show();
+                    });
+                });
+            }).show();
     }
 
     private void open(TdApi.Document document) {

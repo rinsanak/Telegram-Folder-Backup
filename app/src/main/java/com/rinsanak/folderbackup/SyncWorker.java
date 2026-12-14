@@ -66,6 +66,10 @@ public final class SyncWorker extends Worker {
         enqueueFolder(context, chat, true);
     }
 
+    static void cancelFolder(Context context, long chat) {
+        WorkManager.getInstance(context).cancelUniqueWork(FOLDER_WORK + "/" + chat);
+    }
+
     static void enqueueFolder(Context context, long chat, boolean retry) {
         var request = new OneTimeWorkRequest.Builder(SyncWorker.class)
             .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
@@ -239,10 +243,11 @@ public final class SyncWorker extends Worker {
                             run.finish("Backup will continue in the next run");
                             return Result.retry();
                         }
-                        if (!folder.linked() || !folderEnabled(folder.chat())) continue;
+                        if (!folderEnabled(folder.chat()) || (!folder.linked()
+                                && SecondaryBackup.target(context, owner, folder.chat()) == 0)) continue;
                         var targets = failedItems.stream().filter(f -> !f.pick() && f.chat() == folder.chat())
                             .collect(java.util.stream.Collectors.toList());
-                        if (retryOnly && targets.isEmpty()) continue;
+                        if (retryOnly && targets.isEmpty() && SecondaryBackup.target(context, owner, folder.chat()) == 0) continue;
                         run.folder(folder.chat(), folder.name());
                         if (isStopped() || !telegram.ready()) throw new InterruptedException();
                         try {
@@ -253,8 +258,14 @@ public final class SyncWorker extends Worker {
                             // stale (or absent after a refresh), while the folder still has unuploaded
                             // media.  Re-scan the folder and let the normal receipt/marker checks skip
                             // already uploaded files.
-                            int count = syncFolder(telegram, store, folder, index, run, deadline);
+                            int count = folder.linked() ? syncFolder(telegram, store, folder, index, run, deadline) : 0;
                             store.status(folder.chat(), count == 0 ? "Scan complete" : "Uploaded " + count + " new files");
+                            SecondaryBackup.sync(context, telegram, store, folder, () -> {
+                                checkWindow(deadline);
+                                if (isStopped() || !folderEnabled(folder.chat()) || !store.configured(owner, folder.chat())) {
+                                    throw new InterruptedException();
+                                }
+                            });
                             DebugLog.event(context, DebugLog.Event.FOLDER_SCAN_FINISHED, count);
                         } catch (InterruptedException e) {
                             throw e;
@@ -298,6 +309,7 @@ public final class SyncWorker extends Worker {
         var names = new java.util.HashMap<Long, String>();
         for (BackupStore.Folder folder : store.folders(owner)) names.put(folder.chat(), folder.name());
         for (BackupStore.Pick pick : store.queued(owner)) {
+            if (!folderEnabled(pick.chat()) || !store.configured(owner, pick.chat())) continue;
             if (retryOnly && failures.stream().noneMatch(f -> f.pick() && f.chat() == pick.chat()
                     && f.uri().equals(pick.uri()))) continue;
             checkWindow(deadline);
@@ -315,7 +327,7 @@ public final class SyncWorker extends Worker {
                 Documents.Entry entry = original == null ? Documents.picked(resolver, uri)
                     : new Documents.Entry(uri, original.getPath(), original.getName(), null, original.length(), original.lastModified());
                 run.active(pick.chat(), entry.name());
-                Outcome outcome = Documents.mediaType(entry.mime(), entry.name()) == null ? Outcome.SKIPPED
+                Outcome outcome = entry.name().startsWith(".") || Documents.mediaType(entry.mime(), entry.name()) == null ? Outcome.SKIPPED
                     : syncFile(telegram, store, pick.chat(), owner, entry, null, original, index, run);
                 record(run, pick.chat(), pick.uri(), outcome);
                 if (outcome == Outcome.WAITING) continue;
@@ -334,6 +346,10 @@ public final class SyncWorker extends Worker {
                     }
                 }
                 store.status(pick.chat(), outcome == Outcome.SENT ? "Media uploaded" : "Selection processed");
+                if (outcome != Outcome.SKIPPED && getInputData().getBoolean(PICKS_ONLY, false)
+                        && SecondaryBackup.target(getApplicationContext(), owner, pick.chat()) != 0) {
+                    enqueueFolder(getApplicationContext(), pick.chat(), false);
+                }
             } catch (InterruptedException e) {
                 throw e;
             } catch (Exception e) {
@@ -391,7 +407,7 @@ public final class SyncWorker extends Worker {
             Documents.mediaType(entry.mime(), entry.name()), entry.size(), entry.modified());
     }
 
-    private static String marker(Documents.Entry entry) throws Exception {
+    static String marker(Documents.Entry entry) throws Exception {
         return BackupStore.tag(entry.uri().getAuthority() + "/" + entry.id(), entry.size(), entry.modified());
     }
 
@@ -458,7 +474,12 @@ public final class SyncWorker extends Worker {
 
     private java.util.Map<String, Documents.Entry> scanFolder(BackupStore.Folder folder)
             throws Exception {
-        var resolver = getApplicationContext().getContentResolver();
+        return scanFolder(getApplicationContext(), folder, this::isStopped);
+    }
+
+    static java.util.Map<String, Documents.Entry> scanFolder(Context context, BackupStore.Folder folder,
+            java.util.function.BooleanSupplier stopped) throws Exception {
+        var resolver = context.getContentResolver();
         Uri tree = Uri.parse(folder.uri());
         if (resolver.getPersistedUriPermissions().stream()
             .noneMatch(permission -> permission.isReadPermission() && permission.getUri().equals(tree))) {
@@ -469,10 +490,11 @@ public final class SyncWorker extends Worker {
         var entries = new java.util.LinkedHashMap<String, Documents.Entry>();
         directories.add(new Directory(DocumentsContract.getTreeDocumentId(tree), ""));
         while (!directories.isEmpty()) {
-            if (isStopped() || Thread.currentThread().isInterrupted()) throw new InterruptedException();
+            if (stopped.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new InterruptedException();
             Directory directory = directories.removeFirst();
             if (!seen.add(directory.id())) continue;
             for (Documents.Entry entry : Documents.children(resolver, tree, directory.id())) {
+                if (entry.name().startsWith(".")) continue;
                 String path = directory.path() + entry.name();
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(entry.mime())) {
                     directories.add(new Directory(entry.id(), path + "/"));
@@ -493,6 +515,7 @@ public final class SyncWorker extends Worker {
         int count = 0;
         int failures = 0;
         for (var item : entries.entrySet()) {
+            if (!folderEnabled(folder.chat())) break;
             checkWindow(deadline);
             if (isStopped() || !telegram.ready()) throw new InterruptedException();
             run.discovered(folder.chat());
@@ -619,6 +642,7 @@ public final class SyncWorker extends Worker {
         String caption = MediaCaption.encode(marker, digest, type, relativePath, captured);
         long totalBytes = source.length();
         DebugLog.event(getApplicationContext(), DebugLog.Event.UPLOAD_STARTED);
+        if (!folderEnabled(chat) || !store.configured(owner, chat)) return Outcome.WAITING;
         TdApi.Message sent = telegram.sendDocument(chat, marker, caption,
             new TdApi.InputFileLocal(source.getAbsolutePath()), thumbnail, previous,
             pending -> store.remember(chat, marker, pending, false),

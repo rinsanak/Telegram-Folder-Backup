@@ -331,7 +331,7 @@ final class AlbumFiles {
         return confirmed;
     }
 
-    private static void verifyFile(TdApi.Message message, TdApi.File expected) throws IOException {
+    static void verifyFile(TdApi.Message message, TdApi.File expected) throws IOException {
         TdApi.File actual = ((TdApi.MessageDocument) message.content).document.document;
         String expectedId = expected.remote == null ? "" : expected.remote.uniqueId;
         String actualId = actual.remote == null ? "" : actual.remote.uniqueId;
@@ -364,7 +364,7 @@ final class AlbumFiles {
         return message.senderId instanceof TdApi.MessageSenderUser sender && sender.userId == owner;
     }
 
-    private TdApi.Message get(long chat, long id) throws Exception {
+    TdApi.Message get(long chat, long id) throws Exception {
         try {
             return telegram.request(new TdApi.GetMessage(chat, id), 30);
         } catch (ExecutionException e) {

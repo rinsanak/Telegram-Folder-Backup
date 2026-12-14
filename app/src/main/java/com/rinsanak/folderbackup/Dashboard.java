@@ -363,6 +363,7 @@ final class Dashboard {
         int end = Math.min(start + 10, snapshot.failures().size());
         for (Failure failure : snapshot.failures().subList(start, end)) {
             BackupStore.Folder folder = snapshot.configured().get(failure.chat());
+            if (folder == null) continue;
             String path = failure.path();
             String name = path.substring(path.lastIndexOf('/') + 1);
             card.addView(activity.text(name + (folder == null ? "" : " · " + folder.name()),
@@ -372,6 +373,7 @@ final class Dashboard {
                 reason = "Android could not verify access. Retry, or choose the phone folder again.";
             }
             card.addView(activity.text(reason, 14, MainActivity.MUTED, false));
+            activity.failureActions(card, folder, failure);
         }
         if (end < snapshot.failures().size()) {
             var more = activity.button("Show more failed files", MainActivity.TINT, MainActivity.BLUE, () -> {});
