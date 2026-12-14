@@ -42,8 +42,12 @@ final class SecondaryBackup {
             throw new IOException("Enter the private Telegram group invite link.");
         }
         var info = telegram.request(new TdApi.CheckChatInviteLink(invite), 30);
-        return info.chatId != 0 ? telegram.request(new TdApi.GetChat(info.chatId), 30)
-            : telegram.request(new TdApi.JoinChatByInviteLink(invite), 30);
+        if (info.chatId == 0) {
+            telegram.request(new TdApi.JoinChatByInviteLink(invite), 30);
+            info = telegram.request(new TdApi.CheckChatInviteLink(invite), 30);
+        }
+        if (info.chatId == 0) throw new IOException("Telegram has not confirmed group access. If approval is required, try after approval.");
+        return telegram.request(new TdApi.GetChat(info.chatId), 30);
     }
 
     static void validate(Telegram telegram, long id, boolean recovery) throws Exception {
